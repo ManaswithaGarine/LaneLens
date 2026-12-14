@@ -133,6 +133,81 @@ SQLite database (server/data/monitoring.db)
 
 The React layer owns presentation and form state. The Express layer owns classification, summary statistics, and review transitions. SQLite is the single source of truth for readings, decisions, notes, and challan IDs.
 
+### 5.1 Speed Submission and Classification
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Operator
+    participant UI as Frontend (React)
+    participant API as Backend (Express)
+    participant DB as Database (SQLite)
+
+    Operator->>UI: Select demo vehicle and submit speed
+    UI->>API: POST /api/readings with speed and vehicleId
+    API->>API: Validate speed and check configured limit
+
+    alt Invalid speed
+        API-->>UI: 400 Invalid speed
+        UI-->>Operator: Show validation error
+    else Valid speed
+        alt Speed is at or below the limit
+            API->>DB: Save reading with status Normal
+        else Speed exceeds the limit
+            API->>DB: Save reading with status Pending Review
+        end
+        DB-->>API: Return saved reading
+        API-->>UI: Return reading ID and status
+        UI-->>Operator: Show result and review link if flagged
+    end
+```
+
+### 5.2 Review Decision and Demo Challan
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Reviewer
+    participant UI as Frontend (React)
+    participant API as Backend (Express)
+    participant DB as Database (SQLite)
+
+    Reviewer->>UI: Open flagged case
+    UI->>API: GET /api/review-queue
+    API->>DB: Fetch overspeeding readings
+    DB-->>API: Return cases and saved decisions
+    API-->>UI: Return review queue
+    UI-->>Reviewer: Show selected case and review controls
+
+    Reviewer->>UI: Approve or reject with optional notes
+    UI->>API: PATCH /api/review-queue/:id
+    API->>DB: Begin transaction and load case
+
+    alt Case does not exist
+        API-->>UI: 404 Case not found
+    else Decision conflicts with a finalized case
+        API-->>UI: 409 Conflict
+    else Case is already approved with a challan ID
+        API-->>UI: 200 Return existing challan ID
+        UI-->>Reviewer: Show saved demo challan
+    else Approval needs a challan ID
+        API->>DB: Save approval and challan code atomically
+        Note over API,DB: For a legacy approval, preserve its review notes and timestamp
+        DB-->>API: Commit and return approved case
+        API-->>UI: 200 Approved with challan ID
+        UI-->>Reviewer: Show printable demo challan
+    else Reviewer rejects case
+        API->>DB: Save rejection and commit
+        API-->>UI: 200 Rejected with no challan
+        UI-->>Reviewer: Show rejected status
+    end
+```
+
+The diagrams describe the current simulation workflow. At the default
+60 km/h limit, readings of 48 and 60 km/h are within the limit, while
+75 km/h enters the Review Queue. An approved case retains its demo
+challan ID across refreshes and API restarts.
+
 ---
 
 ## 6. Database Schema
