@@ -6,14 +6,14 @@ const WORKFLOW_STEPS = [
     stepLabel: 'STEP 1 – SEND A SAMPLE READING',
     title: 'Simulate Speed Telemetry',
     description:
-      'Users select a speed from the Demo Controls page and submit the reading to the backend.',
+      'Users select a speed on the Simulator tab and submit the reading to the backend.',
     Icon: SlidersHorizontal,
   },
   {
-    stepLabel: 'STEP 2 – VIEW IN DASHBOARD',
+    stepLabel: 'STEP 2 – VIEW IN MONITORING',
     title: 'Monitor Fleet Readings',
     description:
-      'Submitted vehicle speed readings are displayed in the Dashboard with their speed, timestamp and status.',
+      'Submitted vehicle speed readings are displayed on the Monitoring tab with their speed, timestamp and status.',
     Icon: LayoutDashboard,
   },
   {

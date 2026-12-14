@@ -1,7 +1,7 @@
 {
-  "name": "fleetguard-vehicle-monitoring",
+  "name": "lanelens-vehicle-speed-monitoring",
   "version": "1.0.0",
-  "description": "FleetGuard – Vehicle Speed Monitoring System",
+  "description": "LaneLens – Vehicle Speed Monitoring System",
   "type": "module",
   "scripts": {
     "dev": "concurrently -n \"SERVER,CLIENT\" -c \"blue,green\" \"node server/index.js\" \"vite\"",

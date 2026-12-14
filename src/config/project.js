@@ -1,5 +1,5 @@
 export const PROJECT_INFO = {
-  name: 'FleetGuard – Vehicle Speed Monitoring System',
-  shortName: 'FleetGuard',
-  subtitle: 'Real-time vehicle speed telemetry, monitoring, and compliance review',
+  name: 'LaneLens – Vehicle Speed Monitoring System',
+  shortName: 'LaneLens',
+  subtitle: 'Traffic operations workspace for speed monitoring and compliance review',
 };

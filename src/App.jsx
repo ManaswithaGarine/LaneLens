@@ -4,7 +4,6 @@ import Navbar from './components/Navbar';
 import Dashboard from './pages/Dashboard';
 import DemoControls from './pages/DemoControls';
 import ReviewQueue from './pages/ReviewQueue';
-import { PROJECT_INFO } from './config/project';
 import { fetchReadingStats } from './services/readingService';
 import './App.css';
 
@@ -28,13 +27,9 @@ export default function App() {
     <BrowserRouter>
       <div className="app-shell">
         <Navbar pendingReviewCount={pendingReviewCount} />
-
         <main className="main-content">
           <Routes>
-            <Route
-              path="/"
-              element={<Dashboard onStatsSync={setPendingReviewCount} />}
-            />
+            <Route path="/" element={<Dashboard onStatsSync={setPendingReviewCount} />} />
             <Route
               path="/demo-controls"
               element={<DemoControls onReadingSubmitted={syncPendingCount} />}
@@ -45,13 +40,6 @@ export default function App() {
             />
           </Routes>
         </main>
-
-        <footer className="footer">
-          <div className="footer-inner">
-            <span>{PROJECT_INFO.name}</span>
-            <span>React + Express + SQLite Vehicle Telemetry Demo</span>
-          </div>
-        </footer>
       </div>
     </BrowserRouter>
   );

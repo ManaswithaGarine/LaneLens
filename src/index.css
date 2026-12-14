@@ -1,39 +1,44 @@
 :root {
-  --bg-page: #f4f6f9;
+  --bg-page: #f3f6fc;
   --bg-surface: #ffffff;
-  --bg-muted: #f8fafc;
-  --bg-nav: #0f172a;
-  --text-primary: #0f172a;
-  --text-secondary: #475569;
-  --text-muted: #64748b;
-  --border-color: #e2e8f0;
-  --border-strong: #cbd5e1;
+  --bg-muted: #f6f8fd;
+  --text-primary: #17233b;
+  --text-secondary: #485671;
+  --text-muted: #66738c;
+  --border-color: #dfe6f3;
+  --border-strong: #c4d1e8;
 
-  --accent-primary: #2563eb;
-  --accent-primary-hover: #1d4ed8;
-  --accent-primary-soft: #eff6ff;
+  --accent-primary: #2457d6;
+  --accent-primary-hover: #1d4bbe;
+  --accent-primary-soft: #eaf0ff;
+  --accent-primary-border: #cbd8f8;
 
-  --success-text: #15803d;
-  --success-bg: #dcfce7;
-  --success-border: #bbf7d0;
+  --success-text: #256b46;
+  --success-bg: #e9f6ef;
+  --success-border: #c9e7d7;
 
-  --warning-text: #b45309;
-  --warning-bg: #fef3c7;
-  --warning-border: #fde68a;
+  --warning-text: #8a5a0b;
+  --warning-bg: #fff4db;
+  --warning-border: #efd8a6;
 
-  --danger-text: #b91c1c;
-  --danger-bg: #fee2e2;
-  --danger-border: #fecaca;
+  --danger-text: #b4232c;
+  --danger-bg: #fcecee;
+  --danger-border: #f2c9ce;
 
-  --info-text: #0369a1;
-  --info-bg: #e0f2fe;
-  --info-border: #bae6fd;
+  --info-text: #1d4bbe;
+  --info-bg: #eaf0ff;
+  --info-border: #cbd8f8;
 
-  --shadow-sm: 0 1px 2px 0 rgba(15, 23, 42, 0.05);
-  --shadow-md: 0 4px 12px -2px rgba(15, 23, 42, 0.08), 0 2px 6px -2px rgba(15, 23, 42, 0.04);
-  --radius-sm: 8px;
-  --radius-md: 12px;
-  --radius-lg: 16px;
+  --table-header-bg: #f0f4fc;
+  --filter-active-bg: #eaf0ff;
+  --chart-limit: #9a6a18;
+
+  --shadow-sm: 0 1px 2px 0 rgba(23, 35, 59, 0.05);
+  --radius-sm: 6px;
+  --radius-md: 10px;
+
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen,
+    Ubuntu, sans-serif;
 }
 
 *,
@@ -42,13 +47,18 @@
   box-sizing: border-box;
 }
 
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
 body {
   margin: 0;
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
+  font-family: var(--font-sans);
   background-color: var(--bg-page);
   color: var(--text-primary);
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
 a {
@@ -60,6 +70,29 @@ button {
   font-family: inherit;
 }
 
+:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+::selection {
+  background-color: #d9e4fe;
+  color: #17233b;
+}
+
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }

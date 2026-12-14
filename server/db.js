@@ -22,8 +22,25 @@ db.exec(`
     is_overspeeding INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     review_notes TEXT,
-    reviewed_at TEXT
+    reviewed_at TEXT,
+    challan_code TEXT
   );
+`);
+
+// Backward-compatible migration: add the demo challan column to existing
+// databases without touching any stored readings. Safe to run repeatedly.
+const columns = db.prepare('PRAGMA table_info(speed_readings)').all();
+const hasChallanCode = columns.some((column) => column.name === 'challan_code');
+
+if (!hasChallanCode) {
+  db.exec('ALTER TABLE speed_readings ADD COLUMN challan_code TEXT');
+}
+
+// One unique demo challan per reading. A partial index keeps legacy/NULL rows valid.
+db.exec(`
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_speed_readings_challan_code
+  ON speed_readings (challan_code)
+  WHERE challan_code IS NOT NULL;
 `);
 
 export default db;

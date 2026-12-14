@@ -1,80 +1,85 @@
-export default function SpeedTrendChart({ readings = [], speedThreshold }) {
+const WIDTH = 620;
+
+export default function SpeedTrendChart({ readings = [], speedThreshold, compact = false }) {
+  const HEIGHT = compact ? 190 : 250;
+  const PAD_LEFT = compact ? 46 : 52;
+  const PAD_RIGHT = compact ? 18 : 24;
+  const PAD_TOP = compact ? 18 : 24;
+  const PAD_BOTTOM = compact ? 38 : 48;
+
   if (!readings.length) {
     return (
-      <div className="empty-state" style={{ padding: '24px 12px' }}>
-        <p style={{ margin: 0 }}>Submit speed readings to view speed trends against the threshold.</p>
+      <div className={`chart-empty${compact ? ' compact' : ''}`}>
+        <p>No readings yet. Submit a speed reading to plot it against the limit.</p>
       </div>
     );
   }
 
-  // Show up to the latest 12 readings in chronological order (oldest -> newest)
+  // Latest 12 readings, chronological (oldest -> newest).
   const ordered = [...readings].slice(0, 12).reverse();
-  const width = 520;
-  const height = 210;
-  const padLeft = 42;
-  const padRight = 20;
-  const padTop = 22;
-  const padBottom = 34;
-  const plotWidth = width - padLeft - padRight;
-  const plotHeight = height - padTop - padBottom;
 
   const thresholdValue = Number.isFinite(speedThreshold) ? speedThreshold : 60;
-  const maxSpeed = Math.max(
-    thresholdValue + 25,
-    ...ordered.map((r) => Number(r.speed) || 0),
+  const rawMax = Math.max(
+    thresholdValue + 20,
+    ...ordered.map((reading) => Number(reading.speed) || 0),
     80
   );
-  const minSpeed = 0;
+  const maxSpeed = Math.ceil(rawMax / 10) * 10;
+
+  const plotWidth = WIDTH - PAD_LEFT - PAD_RIGHT;
+  const plotHeight = HEIGHT - PAD_TOP - PAD_BOTTOM;
 
   const yForSpeed = (speed) => {
-    const ratio = (speed - minSpeed) / (maxSpeed - minSpeed || 1);
-    return padTop + plotHeight - ratio * plotHeight;
+    const ratio = speed / maxSpeed;
+    return PAD_TOP + plotHeight - ratio * plotHeight;
   };
 
-  const xForIndex = (idx) => {
+  const xForIndex = (index) => {
     if (ordered.length === 1) {
-      return padLeft + plotWidth / 2;
+      return PAD_LEFT + plotWidth / 2;
     }
-    return padLeft + (idx / (ordered.length - 1)) * plotWidth;
+    return PAD_LEFT + (index / (ordered.length - 1)) * plotWidth;
   };
 
-  const points = ordered.map((item, idx) => ({
-    x: xForIndex(idx),
-    y: yForSpeed(item.speed),
+  const points = ordered.map((item, index) => ({
     ...item,
+    x: xForIndex(index),
+    y: yForSpeed(Number(item.speed) || 0),
   }));
 
-  const polylinePoints = points.map((p) => `${p.x},${p.y}`).join(' ');
+  const polylinePoints = points.map((point) => `${point.x},${point.y}`).join(' ');
   const thresholdY = yForSpeed(thresholdValue);
-  const yTicks = [0, Math.round(maxSpeed / 2), Math.round(maxSpeed)];
+
+  const yTicks = [0, maxSpeed / 4, maxSpeed / 2, (maxSpeed * 3) / 4, maxSpeed].map((value) =>
+    Math.round(value)
+  );
 
   return (
-    <div style={{ width: '100%', overflowX: 'auto' }}>
+    <div className={`chart-wrap${compact ? ' compact' : ''}`}>
       <svg
-        viewBox={`0 0 ${width} ${height}`}
-        style={{ width: '100%', height: 'auto', minWidth: '300px', display: 'block' }}
+        viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
+        className="speed-chart"
         role="img"
-        aria-label="Speed reading trends chart"
+        aria-label={`Speed trend of the latest ${ordered.length} readings against the ${thresholdValue} km/h limit`}
       >
-        {/* Horizontal grid lines */}
         {yTicks.map((tick) => {
           const y = yForSpeed(tick);
           return (
             <g key={tick}>
               <line
-                x1={padLeft}
+                x1={PAD_LEFT}
                 y1={y}
-                x2={width - padRight}
+                x2={WIDTH - PAD_RIGHT}
                 y2={y}
-                stroke="#e2e8f0"
+                stroke="var(--border-color)"
                 strokeWidth="1"
               />
               <text
-                x={padLeft - 8}
-                y={y + 4}
+                x={PAD_LEFT - 8}
+                y={y + 3.5}
                 textAnchor="end"
-                fontSize="10"
-                fill="#64748b"
+                fontSize="10.5"
+                fill="var(--text-muted)"
               >
                 {tick}
               </text>
@@ -82,75 +87,119 @@ export default function SpeedTrendChart({ readings = [], speedThreshold }) {
           );
         })}
 
-        {/* Threshold reference line */}
         <line
-          x1={padLeft}
+          x1={PAD_LEFT}
+          y1={PAD_TOP}
+          x2={PAD_LEFT}
+          y2={HEIGHT - PAD_BOTTOM}
+          stroke="var(--border-strong)"
+          strokeWidth="1"
+        />
+        <line
+          x1={PAD_LEFT}
+          y1={HEIGHT - PAD_BOTTOM}
+          x2={WIDTH - PAD_RIGHT}
+          y2={HEIGHT - PAD_BOTTOM}
+          stroke="var(--border-strong)"
+          strokeWidth="1"
+        />
+
+        <text
+          x={13}
+          y={PAD_TOP + plotHeight / 2}
+          textAnchor="middle"
+          fontSize="10"
+          fontWeight="600"
+          fill="var(--text-muted)"
+          transform={`rotate(-90 13 ${PAD_TOP + plotHeight / 2})`}
+        >
+          km/h
+        </text>
+
+        {/* Threshold line */}
+        <line
+          x1={PAD_LEFT}
           y1={thresholdY}
-          x2={width - padRight}
+          x2={WIDTH - PAD_RIGHT}
           y2={thresholdY}
-          stroke="#dc2626"
+          stroke="var(--chart-limit)"
           strokeWidth="1.5"
-          strokeDasharray="5 4"
+          strokeDasharray="6 4"
         />
         <text
-          x={width - padRight}
-          y={Math.max(12, thresholdY - 5)}
+          x={WIDTH - PAD_RIGHT}
+          y={Math.max(11, thresholdY - 5)}
           textAnchor="end"
           fontSize="10"
           fontWeight="600"
-          fill="#b91c1c"
+          fill="var(--chart-limit)"
         >
-          Limit: {thresholdValue} km/h
+          Limit {thresholdValue}
         </text>
 
-        {/* Trend polyline */}
         {points.length > 1 && (
           <polyline
             fill="none"
-            stroke="#2563eb"
-            strokeWidth="2.5"
+            stroke="var(--accent-primary)"
+            strokeWidth="2"
             strokeLinecap="round"
             strokeLinejoin="round"
             points={polylinePoints}
           />
         )}
 
-        {/* Data points */}
-        {points.map((pt) => {
-          const isOver = pt.isOverspeeding;
+        {points.map((point, index) => {
+          const isOver = point.isOverspeeding;
           return (
-            <g key={pt.id}>
+            <g key={point.id}>
+              <title>
+                {`${point.readingId} · ${point.vehicleId} · ${point.speed} km/h · ${
+                  isOver ? 'Overspeeding' : 'Within limit'
+                }`}
+              </title>
               <circle
-                cx={pt.x}
-                cy={pt.y}
-                r="5.5"
-                fill={isOver ? '#dc2626' : '#16a34a'}
+                cx={point.x}
+                cy={point.y}
+                r={isOver ? 5.5 : 4.5}
+                fill={isOver ? 'var(--danger-text)' : 'var(--accent-primary)'}
                 stroke="#ffffff"
-                strokeWidth="2"
+                strokeWidth="1.5"
               />
               <text
-                x={pt.x}
-                y={pt.y - 10}
+                x={point.x}
+                y={point.y - 9}
                 textAnchor="middle"
                 fontSize="10"
                 fontWeight="600"
-                fill={isOver ? '#b91c1c' : '#15803d'}
+                fill={isOver ? 'var(--danger-text)' : 'var(--accent-primary)'}
               >
-                {pt.speed}
+                {point.speed}
               </text>
               <text
-                x={pt.x}
-                y={height - 10}
+                x={point.x}
+                y={HEIGHT - PAD_BOTTOM + 14}
                 textAnchor="middle"
-                fontSize="9.5"
-                fill="#64748b"
+                fontSize="9"
+                fill="var(--text-muted)"
               >
-                {pt.readingId}
+                {index + 1}
               </text>
             </g>
           );
         })}
       </svg>
+
+      <div className="chart-legend" aria-hidden="true">
+        <span className="legend-item">
+          <span className="legend-dot legend-dot-normal" /> Within limit
+        </span>
+        <span className="legend-item">
+          <span className="legend-dot legend-dot-over" /> Overspeeding
+        </span>
+        <span className="legend-item">
+          <span className="legend-dash" /> Limit {thresholdValue} km/h
+        </span>
+      </div>
     </div>
   );
 }

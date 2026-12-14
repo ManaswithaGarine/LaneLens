@@ -1,59 +1,51 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import {
-  Activity,
-  AlertCircle,
-  AlertTriangle,
-  ArrowRight,
-  CheckCircle2,
-  Clock,
-  Gauge,
-  Loader2,
-  RefreshCw,
-  ShieldAlert,
-  TrendingUp,
-} from 'lucide-react';
-import AboutDemo from '../components/AboutDemo';
+import { AlertCircle, Loader2, Plus, RefreshCw } from 'lucide-react';
 import SpeedTrendChart from '../components/SpeedTrendChart';
 import { fetchReadings } from '../services/readingService';
 
-const STATUS_FILTERS = [
-  'All',
-  'Normal',
-  'Overspeeding',
-  'Pending Review',
-  'Approved',
-  'Rejected',
+const FILTERS = [
+  { label: 'All', value: 'All' },
+  { label: 'Within limit', value: 'Normal' },
+  { label: 'Pending', value: 'Pending Review' },
+  { label: 'Approved', value: 'Approved' },
+  { label: 'Rejected', value: 'Rejected' },
 ];
 
-function getStatusBadgeClass(status) {
-  switch (status) {
-    case 'Normal':
-      return 'status-normal';
-    case 'Overspeeding':
-      return 'status-overspeeding';
-    case 'Pending Review':
-      return 'status-pending-review';
-    case 'Approved':
-      return 'status-approved';
-    case 'Rejected':
-      return 'status-rejected';
-    default:
-      return 'status-rejected';
-  }
+const STATUS_META = {
+  Normal: { label: 'Within limit', className: 'status-normal' },
+  Overspeeding: { label: 'Overspeeding', className: 'status-overspeeding' },
+  'Pending Review': { label: 'Pending', className: 'status-pending-review' },
+  Approved: { label: 'Approved', className: 'status-approved' },
+  Rejected: { label: 'Rejected', className: 'status-rejected' },
+};
+
+const EMPTY_SUMMARY = {
+  total: 0,
+  normal: 0,
+  overspeeding: 0,
+  pendingReview: 0,
+  approved: 0,
+  rejected: 0,
+  speedThreshold: null,
+};
+
+function statusMeta(status) {
+  return STATUS_META[status] || { label: status, className: 'status-rejected' };
+}
+
+function formatTime(iso) {
+  return new Date(iso).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
 export default function Dashboard({ onStatsSync }) {
   const [readings, setReadings] = useState([]);
-  const [summary, setSummary] = useState({
-    total: 0,
-    normal: 0,
-    overspeeding: 0,
-    pendingReview: 0,
-    approved: 0,
-    rejected: 0,
-    speedThreshold: null,
-  });
+  const [summary, setSummary] = useState(EMPTY_SUMMARY);
   const [statusFilter, setStatusFilter] = useState('All');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -70,16 +62,13 @@ export default function Dashboard({ onStatsSync }) {
 
       try {
         const data = await fetchReadings();
-        setReadings(data.readings || []);
-        const nextSummary = data.summary || {
-          total: 0,
-          normal: 0,
-          overspeeding: 0,
-          pendingReview: 0,
-          approved: 0,
-          rejected: 0,
-          speedThreshold: data.speedThreshold ?? null,
+        const nextReadings = data.readings || [];
+        const nextSummary = {
+          ...EMPTY_SUMMARY,
+          ...(data.summary || {}),
+          speedThreshold: data.summary?.speedThreshold ?? data.speedThreshold ?? null,
         };
+        setReadings(nextReadings);
         setSummary(nextSummary);
         if (onStatsSync) {
           onStatsSync(nextSummary.pendingReview || 0);
@@ -102,47 +91,57 @@ export default function Dashboard({ onStatsSync }) {
     if (statusFilter === 'All') {
       return readings;
     }
-    return readings.filter((r) => r.status === statusFilter);
+    return readings.filter((reading) => reading.status === statusFilter);
   }, [readings, statusFilter]);
 
-  const speedMetrics = useMemo(() => {
+  const visibleReadings = useMemo(() => filteredReadings.slice(0, 10), [filteredReadings]);
+
+  const speedSummary = useMemo(() => {
     if (!readings.length) {
-      return {
-        latest: null,
-        averageSpeed: 0,
-        maxSpeed: 0,
-        normalPercent: 0,
-        overPercent: 0,
-      };
+      return { average: null, peak: null };
     }
+    const total = readings.reduce((acc, item) => acc + Number(item.speed || 0), 0);
+    const peak = Math.max(...readings.map((item) => Number(item.speed || 0)));
+    return { average: (total / readings.length).toFixed(1), peak };
+  }, [readings]);
 
-    const sum = readings.reduce((acc, item) => acc + Number(item.speed || 0), 0);
-    const maxSpeed = Math.max(...readings.map((item) => Number(item.speed || 0)));
-    const totalCount = summary.total || readings.length;
-    const normalPercent = Math.round((summary.normal / totalCount) * 100);
-    const overPercent = Math.round((summary.overspeeding / totalCount) * 100);
-
-    return {
-      latest: readings[0],
-      averageSpeed: (sum / readings.length).toFixed(1),
-      maxSpeed,
-      normalPercent,
-      overPercent,
-    };
-  }, [readings, summary]);
-
-  const thresholdDisplay =
+  const threshold =
     summary.speedThreshold !== null && summary.speedThreshold !== undefined
-      ? `${summary.speedThreshold} km/h`
-      : 'Configured Limit';
+      ? summary.speedThreshold
+      : null;
+  const thresholdDisplay = threshold !== null ? `${threshold} km/h` : '—';
+  const activeFilterLabel = FILTERS.find((filter) => filter.value === statusFilter)?.label;
+  const pendingCount = summary.pendingReview || 0;
 
   return (
     <div className="stack-lg">
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">Vehicle Monitoring Dashboard</h1>
-          <p className="page-description">
-            Live overview of submitted vehicle speed readings, compliance ratios, and review queue status.
+      <header className="page-header">
+        <div className="page-header-main">
+          <div className="title-row">
+            <h1 className="page-title">Vehicle Monitoring</h1>
+            <span className="limit-inline tabular-nums">Limit {thresholdDisplay}</span>
+          </div>
+          <p className="monitoring-summary">
+            <span>
+              <strong className="tabular-nums">{summary.total}</strong> readings
+            </span>
+            <span className="summary-sep" aria-hidden="true">
+              ·
+            </span>
+            <span>
+              <strong className="tabular-nums">{summary.normal}</strong> within limit
+            </span>
+            <span className="summary-sep" aria-hidden="true">
+              ·
+            </span>
+            <span>
+              <strong
+                className={`tabular-nums${summary.overspeeding > 0 ? ' summary-over' : ''}`}
+              >
+                {summary.overspeeding}
+              </strong>{' '}
+              overspeeding
+            </span>
           </p>
         </div>
 
@@ -153,25 +152,29 @@ export default function Dashboard({ onStatsSync }) {
             onClick={() => loadDashboardData({ silent: true })}
             disabled={loading || refreshing}
           >
-            <RefreshCw size={16} className={refreshing ? 'spinner' : ''} />
-            <span>{refreshing ? 'Refreshing...' : 'Refresh Data'}</span>
+            <RefreshCw
+              size={15}
+              className={refreshing ? 'spinner' : ''}
+              aria-hidden="true"
+            />
+            <span>{refreshing ? 'Refreshing…' : 'Refresh'}</span>
           </button>
           <Link to="/demo-controls" className="btn btn-primary">
-            Open Demo Controls
-            <ArrowRight size={16} />
+            <Plus size={15} aria-hidden="true" />
+            Simulate reading
           </Link>
         </div>
-      </div>
+      </header>
 
       {error && (
         <div className="alert alert-error" role="alert">
-          <AlertCircle size={18} style={{ flexShrink: 0, marginTop: '2px' }} />
-          <div style={{ flex: 1 }}>
-            <strong>Unable to load dashboard records:</strong> {error}
+          <AlertCircle size={18} aria-hidden="true" />
+          <div className="alert-body">
+            <strong>Unable to load monitoring records.</strong> {error}
           </div>
           <button
             type="button"
-            className="btn btn-secondary"
+            className="btn btn-secondary btn-small"
             onClick={() => loadDashboardData()}
           >
             Retry
@@ -179,292 +182,185 @@ export default function Dashboard({ onStatsSync }) {
         </div>
       )}
 
-      {/* A. Dashboard Summary Cards */}
-      <section className="summary-grid" aria-label="Dashboard summary cards">
-        <article className="stat-card">
-          <div>
-            <div className="stat-label">Total Speed Readings</div>
-            <div className="stat-value tabular-nums">{summary.total}</div>
-            <div className="stat-meta">All recorded telemetry</div>
-          </div>
-          <span className="stat-icon stat-icon-blue" aria-hidden="true">
-            <Activity size={20} />
-          </span>
-        </article>
-
-        <article className="stat-card">
-          <div>
-            <div className="stat-label">Normal Readings</div>
-            <div className="stat-value tabular-nums">{summary.normal}</div>
-            <div className="stat-meta">Within {thresholdDisplay}</div>
-          </div>
-          <span className="stat-icon stat-icon-green" aria-hidden="true">
-            <CheckCircle2 size={20} />
-          </span>
-        </article>
-
-        <article className="stat-card">
-          <div>
-            <div className="stat-label">Overspeeding Readings</div>
-            <div className="stat-value tabular-nums">{summary.overspeeding}</div>
-            <div className="stat-meta">Exceeded {thresholdDisplay}</div>
-          </div>
-          <span className="stat-icon stat-icon-red" aria-hidden="true">
-            <AlertTriangle size={20} />
-          </span>
-        </article>
-
-        <article className="stat-card">
-          <div>
-            <div className="stat-label">Pending Review Cases</div>
-            <div className="stat-value tabular-nums">{summary.pendingReview}</div>
-            <div className="stat-meta">Awaiting inspection</div>
-          </div>
-          <span className="stat-icon stat-icon-amber" aria-hidden="true">
-            <Clock size={20} />
-          </span>
-        </article>
-      </section>
-
-      {/* D. Review Queue Connection Banner */}
-      <section className="review-banner" aria-label="Review queue connection">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-          <ShieldAlert size={22} color="#b45309" />
-          <div>
-            <div style={{ fontWeight: 700, color: '#78350f' }}>
-              Review Queue: {summary.pendingReview} Pending{' '}
-              {summary.pendingReview === 1 ? 'Case' : 'Cases'}
-            </div>
-            <div style={{ fontSize: '0.86rem', color: '#92400e' }}>
-              {summary.pendingReview > 0
-                ? 'Overspeeding readings exceeding the threshold require inspection in the Review Queue.'
-                : 'All overspeeding cases have been reviewed or no overspeeding readings are pending.'}
-            </div>
-          </div>
-        </div>
-
-        <Link to="/review-queue" className="btn btn-primary">
-          Go to Review Queue ({summary.pendingReview})
-          <ArrowRight size={16} />
-        </Link>
-      </section>
-
       {loading ? (
         <section className="card">
           <div className="empty-state">
-            <Loader2 size={28} className="spinner" color="#2563eb" />
-            <h3>Loading Vehicle Monitoring Data</h3>
-            <p>Fetching speed readings and summary statistics from the backend...</p>
+            <Loader2 size={24} className="spinner" aria-hidden="true" />
+            <p>Loading vehicle pass log…</p>
           </div>
         </section>
       ) : (
-        <>
-          {/* C. Speed Monitoring Section */}
-          <section className="dashboard-grid" aria-label="Speed monitoring analysis">
-            <article className="card">
-              <div className="card-header">
-                <div>
-                  <h2 className="card-title">
-                    <TrendingUp size={18} color="#2563eb" />
-                    Speed Reading Trends
-                  </h2>
-                  <p className="card-subtitle">
-                    Recent speed activity plotted against the {thresholdDisplay} limit
-                  </p>
-                </div>
-              </div>
-              <SpeedTrendChart
-                readings={readings}
-                speedThreshold={summary.speedThreshold}
-              />
-            </article>
-
-            <article className="card">
-              <div className="card-header">
-                <div>
-                  <h2 className="card-title">
-                    <Gauge size={18} color="#2563eb" />
-                    Speed Comparison
-                  </h2>
-                  <p className="card-subtitle">
-                    Normal versus overspeeding readings and recent activity
-                  </p>
-                </div>
-              </div>
-
-              <div className="comparison-bars">
-                <div>
-                  <div
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      fontSize: '0.84rem',
-                      fontWeight: 600,
-                      marginBottom: '6px',
-                    }}
-                  >
-                    <span style={{ color: '#15803d' }}>
-                      Normal: {summary.normal} ({speedMetrics.normalPercent}%)
-                    </span>
-                    <span style={{ color: '#b91c1c' }}>
-                      Overspeeding: {summary.overspeeding} ({speedMetrics.overPercent}%)
-                    </span>
-                  </div>
-                  <div className="ratio-track" aria-label="Normal versus overspeeding ratio">
-                    <div
-                      className="ratio-normal"
-                      style={{ width: `${speedMetrics.normalPercent}%` }}
-                    />
-                    <div
-                      className="ratio-over"
-                      style={{ width: `${speedMetrics.overPercent}%` }}
-                    />
-                  </div>
-                </div>
-
-                <div className="metric-pair-grid">
-                  <div className="mini-metric">
-                    <div className="mini-metric-label">Average Speed</div>
-                    <div className="mini-metric-value tabular-nums">
-                      {readings.length ? `${speedMetrics.averageSpeed} km/h` : '—'}
-                    </div>
-                  </div>
-                  <div className="mini-metric">
-                    <div className="mini-metric-label">Peak Speed</div>
-                    <div className="mini-metric-value tabular-nums">
-                      {readings.length ? `${speedMetrics.maxSpeed} km/h` : '—'}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="mini-metric">
-                  <div className="mini-metric-label">Latest Speed Activity</div>
-                  {speedMetrics.latest ? (
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        marginTop: '6px',
-                        gap: '8px',
-                        flexWrap: 'wrap',
-                      }}
-                    >
-                      <span className="tabular-nums" style={{ fontWeight: 700 }}>
-                        {speedMetrics.latest.vehicleId} · {speedMetrics.latest.speed} km/h
-                      </span>
-                      <span
-                        className={`status-badge ${getStatusBadgeClass(
-                          speedMetrics.latest.status
-                        )}`}
-                      >
-                        {speedMetrics.latest.status}
-                      </span>
-                    </div>
-                  ) : (
-                    <div style={{ marginTop: '6px', fontSize: '0.86rem', color: '#64748b' }}>
-                      No readings recorded yet.
-                    </div>
-                  )}
-                </div>
-              </div>
-            </article>
-          </section>
-
-          {/* B. Recent Speed Readings Table */}
-          <section className="card" aria-label="Recent speed readings">
+        <div className="monitor-grid">
+          <section className="card pass-log" aria-label="Vehicle pass log">
             <div className="card-header">
               <div>
-                <h2 className="card-title">Recent Speed Readings</h2>
-                <p className="card-subtitle">
-                  Showing {filteredReadings.length} of {readings.length} recorded readings
+                <h2 className="card-title">Vehicle pass log</h2>
+                <p className="card-subtitle tabular-nums">
+                  {filteredReadings.length} reading{filteredReadings.length === 1 ? '' : 's'}
+                  {statusFilter !== 'All' ? ` · ${activeFilterLabel}` : ''}
                 </p>
               </div>
 
-              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.85rem', fontWeight: 600 }}>
-                <span>Filter Status:</span>
-                <select
-                  className="select-input"
-                  value={statusFilter}
-                  onChange={(e) => setStatusFilter(e.target.value)}
-                >
-                  {STATUS_FILTERS.map((statusOption) => (
-                    <option key={statusOption} value={statusOption}>
-                      {statusOption}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <div className="filter-tabs" role="group" aria-label="Filter readings by status">
+                {FILTERS.map((filter) => (
+                  <button
+                    key={filter.value}
+                    type="button"
+                    className={`filter-tab${statusFilter === filter.value ? ' active' : ''}`}
+                    aria-pressed={statusFilter === filter.value}
+                    onClick={() => setStatusFilter(filter.value)}
+                  >
+                    {filter.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
-            {filteredReadings.length === 0 ? (
+            {visibleReadings.length === 0 ? (
               <div className="empty-state">
-                <Gauge size={32} color="#94a3b8" />
-                <h3>No Speed Readings Available</h3>
+                <h3>{readings.length === 0 ? 'No readings yet' : 'No matching readings'}</h3>
                 <p>
                   {readings.length === 0
-                    ? 'Submit sample vehicle speeds from the Demo Controls page to populate the dashboard.'
-                    : `No readings match the "${statusFilter}" status filter.`}
+                    ? 'Submit a speed reading to start the pass log.'
+                    : 'Try a different status filter.'}
                 </p>
                 {readings.length === 0 && (
-                  <Link to="/demo-controls" className="btn btn-primary">
-                    Go to Demo Controls
-                    <ArrowRight size={16} />
+                  <Link to="/demo-controls" className="btn btn-primary btn-small">
+                    <Plus size={14} aria-hidden="true" />
+                    Simulate reading
                   </Link>
                 )}
               </div>
             ) : (
               <div className="table-wrapper">
-                <table className="data-table">
+                <table className="data-table pass-table">
+                  <colgroup>
+                    <col />
+                    <col className="col-time" />
+                    <col className="col-speed" />
+                    <col className="col-status" />
+                    <col className="col-action" />
+                  </colgroup>
                   <thead>
                     <tr>
-                      <th>Reading ID</th>
-                      <th>Vehicle ID</th>
-                      <th>Speed (km/h)</th>
-                      <th>Timestamp</th>
+                      <th>Vehicle</th>
+                      <th>Time</th>
+                      <th className="num">Speed</th>
                       <th>Status</th>
+                      <th className="cell-right">Action</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {filteredReadings.map((reading) => (
-                      <tr key={reading.id}>
-                        <td className="tabular-nums" style={{ fontWeight: 600 }}>
-                          {reading.readingId}
-                        </td>
-                        <td>{reading.vehicleId}</td>
-                        <td
-                          className="tabular-nums"
-                          style={{
-                            fontWeight: 700,
-                            color: reading.isOverspeeding ? '#b91c1c' : '#0f172a',
-                          }}
-                        >
-                          {reading.speed} km/h
-                        </td>
-                        <td className="tabular-nums">
-                          {new Date(reading.timestamp).toLocaleString()}
-                        </td>
-                        <td>
-                          <span
-                            className={`status-badge ${getStatusBadgeClass(
-                              reading.status
-                            )}`}
+                    {visibleReadings.map((reading) => {
+                      const meta = statusMeta(reading.status);
+                      const isPending = reading.status === 'Pending Review';
+                      const hasChallan = Boolean(reading.challanId);
+                      const needsCase = reading.isOverspeeding && !hasChallan && !isPending;
+                      let actionLabel = null;
+                      if (isPending) {
+                        actionLabel = 'Review case';
+                      } else if (hasChallan) {
+                        actionLabel = 'View challan';
+                      } else if (needsCase) {
+                        actionLabel = 'Open case';
+                      }
+
+                      return (
+                        <tr key={reading.id}>
+                          <td>
+                            <span className="cell-strong tabular-nums">{reading.vehicleId}</span>
+                            <span className="cell-sub tabular-nums">{reading.readingId}</span>
+                          </td>
+                          <td className="cell-time tabular-nums">
+                            {formatTime(reading.timestamp)}
+                          </td>
+                          <td
+                            className={`num tabular-nums${
+                              reading.isOverspeeding ? ' over' : ''
+                            }`}
                           >
-                            {reading.status}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
+                            {reading.speed}
+                            <span className="num-unit">km/h</span>
+                          </td>
+                          <td>
+                            <span className={`status-badge ${meta.className}`}>{meta.label}</span>
+                          </td>
+                          <td className="cell-right">
+                            {actionLabel ? (
+                              <Link
+                                to={`/review-queue?case=${reading.id}`}
+                                className="row-action"
+                              >
+                                {actionLabel}
+                              </Link>
+                            ) : (
+                              <span className="cell-empty">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
             )}
-          </section>
-        </>
-      )}
 
-      {/* Avinash's About This Demo Card */}
-      <AboutDemo />
+            {filteredReadings.length > visibleReadings.length && (
+              <p className="table-foot tabular-nums">
+                Showing the {visibleReadings.length} most recent of {filteredReadings.length}{' '}
+                readings.
+              </p>
+            )}
+          </section>
+
+          <aside className="rail" aria-label="Monitoring summary">
+            <section className={`card needs-review${pendingCount > 0 ? ' has-pending' : ''}`}>
+              <div className="rail-head">
+                <h2 className="card-title">Needs review</h2>
+                {pendingCount > 0 && (
+                  <span className="status-badge status-pending-review tabular-nums">
+                    {pendingCount} pending
+                  </span>
+                )}
+              </div>
+
+              {pendingCount > 0 ? (
+                <>
+                  <p className="needs-count">
+                    <strong className="tabular-nums">{pendingCount}</strong> case
+                    {pendingCount === 1 ? '' : 's'} awaiting a decision
+                  </p>
+                  <Link to="/review-queue" className="btn btn-secondary btn-small">
+                    Open review queue
+                  </Link>
+                </>
+              ) : (
+                <p className="needs-empty">No cases awaiting review.</p>
+              )}
+
+              {summary.approved > 0 && (
+                <p className="rail-meta tabular-nums">
+                  {summary.approved} approved with challan
+                </p>
+              )}
+            </section>
+
+            <section className="card chart-card" aria-label="Speed trend">
+              <div className="card-header">
+                <div>
+                  <h2 className="card-title">Speed trend</h2>
+                  <p className="card-subtitle tabular-nums">
+                    {speedSummary.average !== null
+                      ? `Avg ${speedSummary.average} · Peak ${speedSummary.peak} · Limit ${thresholdDisplay}`
+                      : `No readings plotted · Limit ${thresholdDisplay}`}
+                  </p>
+                </div>
+              </div>
+              <SpeedTrendChart readings={readings} speedThreshold={threshold} compact />
+            </section>
+          </aside>
+        </div>
+      )}
     </div>
   );
 }

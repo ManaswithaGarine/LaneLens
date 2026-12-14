@@ -18,7 +18,12 @@ function formatReadingRow(row) {
     status: row.status,
     reviewNotes: row.review_notes || null,
     reviewedAt: row.reviewed_at || null,
+    challanId: row.challan_code || null,
   };
+}
+
+function generateChallanCode(readingId) {
+  return `DEMO-CH-${String(readingId).padStart(4, '0')}`;
 }
 
 function getSummaryStats() {
@@ -174,41 +179,98 @@ router.get('/review-queue', (req, res) => {
 });
 
 router.patch('/review-queue/:id', (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'Invalid reading ID.' });
+  }
+
+  const decision = req.body?.decision;
+  if (!VALID_REVIEW_DECISIONS.has(decision)) {
+    return res.status(400).json({ error: "Decision must be 'Approved' or 'Rejected'." });
+  }
+
   try {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) {
-      return res.status(400).json({ error: 'Invalid reading ID.' });
+    let statusCode = 200;
+    let body;
+
+    // Wrap read + write in a single transaction so a decision and its demo
+    // challan are committed atomically.
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = db.prepare('SELECT * FROM speed_readings WHERE id = ?').get(id);
+
+      if (!existing) {
+        statusCode = 404;
+        body = { error: 'Review case not found.' };
+      } else if (!existing.is_overspeeding) {
+        statusCode = 400;
+        body = { error: 'Only overspeeding readings can be reviewed.' };
+      } else if (
+        (existing.status === 'Approved' || existing.status === 'Rejected') &&
+        existing.status !== decision
+      ) {
+        // Finalized cases are immutable: a conflicting decision cannot override
+        // a saved approval/rejection.
+        statusCode = 409;
+        body = {
+          error: `Case ${existing.reading_code} is already finalized as ${existing.status} and cannot be changed.`,
+          reading: formatReadingRow(existing),
+        };
+      } else if (existing.status === decision) {
+        // Idempotent repeat. Preserve the original decision metadata.
+        if (decision === 'Approved' && !existing.challan_code) {
+          // Legacy approved reading: create the missing challan without
+          // altering the original review timestamp or notes.
+          const challanCode = generateChallanCode(existing.id);
+          db.prepare(
+            'UPDATE speed_readings SET challan_code = ? WHERE id = ? AND challan_code IS NULL'
+          ).run(challanCode, existing.id);
+
+          const updated = db.prepare('SELECT * FROM speed_readings WHERE id = ?').get(id);
+          body = {
+            reading: formatReadingRow(updated),
+            challanId: challanCode,
+            message: `Approval retained. Demo challan ${challanCode} created for ${updated.reading_code}.`,
+          };
+        } else {
+          body = {
+            reading: formatReadingRow(existing),
+            challanId: existing.challan_code || null,
+            message: `Case ${existing.reading_code} is already ${decision}.`,
+          };
+        }
+      } else {
+        // First decision on a pending case.
+        const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : null;
+        const reviewedAt = new Date().toISOString();
+        const challanCode = decision === 'Approved' ? generateChallanCode(existing.id) : null;
+
+        db.prepare(
+          `
+          UPDATE speed_readings
+          SET status = ?, review_notes = ?, reviewed_at = ?, challan_code = ?
+          WHERE id = ? AND status = 'Pending Review'
+        `
+        ).run(decision, notes || null, reviewedAt, challanCode, id);
+
+        const updated = db.prepare('SELECT * FROM speed_readings WHERE id = ?').get(id);
+        body = {
+          reading: formatReadingRow(updated),
+          challanId: challanCode,
+          message:
+            decision === 'Approved'
+              ? `Case ${updated.reading_code} approved. Demo challan ${challanCode} generated.`
+              : `Case ${updated.reading_code} marked as ${decision}.`,
+        };
+      }
+
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
     }
 
-    const decision = req.body?.decision;
-    if (!VALID_REVIEW_DECISIONS.has(decision)) {
-      return res.status(400).json({ error: "Decision must be 'Approved' or 'Rejected'." });
-    }
-
-    const existing = db.prepare('SELECT * FROM speed_readings WHERE id = ?').get(id);
-    if (!existing) {
-      return res.status(404).json({ error: 'Review case not found.' });
-    }
-    if (!existing.is_overspeeding) {
-      return res.status(400).json({ error: 'Only overspeeding readings can be reviewed.' });
-    }
-
-    const notes = typeof req.body?.notes === 'string' ? req.body.notes.trim() : null;
-    const reviewedAt = new Date().toISOString();
-
-    db.prepare(
-      `
-      UPDATE speed_readings
-      SET status = ?, review_notes = ?, reviewed_at = ?
-      WHERE id = ?
-    `
-    ).run(decision, notes || null, reviewedAt, id);
-
-    const updated = db.prepare('SELECT * FROM speed_readings WHERE id = ?').get(id);
-    return res.json({
-      reading: formatReadingRow(updated),
-      message: `Case ${updated.reading_code} marked as ${decision}.`,
-    });
+    return res.status(statusCode).json(body);
   } catch (err) {
     return res.status(500).json({ error: 'Failed to update review case.', details: err.message });
   }
