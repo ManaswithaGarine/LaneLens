@@ -1,7 +1,22 @@
 const API_BASE = (import.meta.env.VITE_API_BASE || '/api').replace(/\/$/, '');
 
+export function apiUrl(path) {
+  return `${API_BASE}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
 async function request(path, options) {
-  const response = await fetch(`${API_BASE}${path}`, options);
+  let response;
+  try {
+    response = await fetch(apiUrl(path), options);
+  } catch (error) {
+    const cause = error?.cause;
+    const causeDetail = cause?.code || cause?.message;
+    throw new Error(
+      causeDetail
+        ? `Backend request failed: ${error.message} (${causeDetail})`
+        : `Backend request failed: ${error.message}`
+    );
+  }
   const payload = await response.json().catch(() => null);
   if (!response.ok) {
     throw new Error(payload?.error || payload?.detail || `Request failed with status ${response.status}`);
@@ -11,6 +26,10 @@ async function request(path, options) {
 
 export function fetchDashboard() {
   return request('/dashboard');
+}
+
+export function fetchBackendHealth() {
+  return request('/health');
 }
 
 export function fetchCameras() {
@@ -99,6 +118,18 @@ export function fetchSettings() {
   return request('/settings');
 }
 
+export function fetchValidationRecords() {
+  return request('/validation');
+}
+
+export function updateValidationRecord(key, body) {
+  return request(`/validation/${encodeURIComponent(key)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
 export function updateSettings(body) {
   return request('/settings', {
     method: 'PUT',
@@ -160,6 +191,10 @@ export function fetchProcessingHealth() {
   return request('/processing/health');
 }
 
+export function fetchStorageHealth() {
+  return request('/storage/health');
+}
+
 export function uploadVideo(file, cameraId) {
   const form = new FormData();
   form.append('video', file);
@@ -173,4 +208,57 @@ export function startProcessing(jobId, confidence = 0.25) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ confidence }),
   });
+}
+
+export function fetchVideoValidationRuns() {
+  return request('/video-validation');
+}
+
+export function uploadRecordedVideo(file, {
+  videoIdentifier,
+  testerName,
+  testScenario,
+  cameraId,
+  sourceClassification,
+}) {
+  const form = new FormData();
+  form.append('video', file);
+  form.append('videoIdentifier', videoIdentifier);
+  form.append('testerName', testerName);
+  if (testScenario) form.append('testScenario', testScenario);
+  if (cameraId) form.append('cameraId', String(cameraId));
+  form.append('sourceClassification', sourceClassification);
+  return request('/video-validation/upload', { method: 'POST', body: form });
+}
+
+export function startVideoValidation(id) {
+  return request(`/video-validation/${id}/process`, { method: 'POST' });
+}
+
+export function updateVideoValidation(id, body) {
+  return request(`/video-validation/${id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function downloadVideoValidationReport(id) {
+  const response = await fetch(apiUrl(`/video-validation/${id}/report`));
+  if (!response.ok) {
+    const payload = await response.json().catch(() => null);
+    throw new Error(payload?.error || 'Report download failed.');
+  }
+  const blob = await response.blob();
+  const disposition = response.headers.get('Content-Disposition') || '';
+  const filenameMatch = disposition.match(/filename="([^"]+)"/);
+  const filename = filenameMatch?.[1] || `lanelens-validation-${id}.json`;
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
 }

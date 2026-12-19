@@ -3,8 +3,82 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
 
 process.env.DB_PATH = path.join(os.tmpdir(), `lanelens-test-${process.pid}.db`);
+
+const fakeCvServer = http.createServer((req, res) => {
+  if (req.url === '/validate-motion-file') {
+    let requestBody = '';
+    req.on('data', (chunk) => { requestBody += chunk; });
+    req.on('end', () => {
+      const parsed = JSON.parse(requestBody || '{}');
+      const movement = String(parsed.videoIdentifier || '').includes('MOVEMENT');
+      res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+      res.write(`${JSON.stringify({
+        type: 'progress',
+        frameNumber: 0,
+        timestampSeconds: 0,
+        cameraMotionStatus: movement ? 'MOVEMENT DETECTED' : 'STABLE',
+        movementDetected: movement,
+        progress: 50,
+        processedFrames: 1,
+      })}\n`);
+      res.end(`${JSON.stringify({
+        type: 'final',
+        status: movement ? 'CAMERA MOVEMENT DETECTED' : 'STABLE',
+        movementDetected: movement,
+        movementTimestamps: movement ? [0] : [],
+        movementFrames: movement ? [0] : [],
+        processedFrames: 1,
+        frameCount: 1,
+        fps: 30,
+        frameWidth: 640,
+        frameHeight: 360,
+        progress: 100,
+      })}\n`);
+    });
+    return;
+  }
+  let requestBody = '';
+  req.on('data', (chunk) => { requestBody += chunk; });
+  req.on('end', () => {
+    const parsed = JSON.parse(requestBody || '{}');
+    const overspeed = String(parsed.sessionId || '').includes('overspeed');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+    cameraId: 1,
+    frameWidth: 640,
+    frameHeight: 360,
+    detections: [{
+      trackingId: 1,
+      vehicleCategory: 'Car',
+      confidence: 0.95,
+      bbox: [100, 100, 240, 240],
+      vehicleCrop: null,
+      ocr: null,
+    }],
+    speedMeasurements: [{
+      trackingId: 1,
+      speedKmh: 90,
+      confidence: 0.95,
+      reliable: true,
+    }],
+    cameraMotionStatus: overspeed ? 'STABLE' : 'MOVEMENT DETECTED',
+    cameraMovementDetected: !overspeed,
+    cameraMotion: {
+      status: overspeed ? 'STABLE' : 'MOVEMENT DETECTED',
+      detected: overspeed ? false : true,
+      translationPixels: 5,
+      rotationDegrees: 0,
+      scaleChange: 0,
+      inlierCount: 100,
+    },
+    }));
+  });
+});
+await new Promise((resolve) => fakeCvServer.listen(0, '127.0.0.1', resolve));
+process.env.CV_SERVICE_URL = `http://127.0.0.1:${fakeCvServer.address().port}`;
 
 const [{ default: db }, { default: express }, { default: operationsRouter }] =
   await Promise.all([
@@ -20,6 +94,7 @@ const server = app.listen(0);
 
 test.after(() => {
   server.close();
+  fakeCvServer.close();
   db.close();
   fs.rmSync(process.env.DB_PATH, { force: true });
 });
@@ -41,9 +116,341 @@ test('database foundation creates required tables', () => {
     'processing_jobs',
     'vehicle_detections',
     'violations',
+    'validation_records',
+    'recorded_video_validations',
   ]) {
     assert.ok(tables.includes(name), `missing table: ${name}`);
   }
+});
+
+test('validation registry distinguishes implementation and actual test status', async () => {
+  const response = await fetch(apiUrl('/api/validation'));
+  assert.equal(response.status, 200);
+  const payload = await response.json();
+  const reviewer = payload.records.find((record) => record.key === 'reviewer_workflow');
+  assert.ok(reviewer);
+  assert.equal(reviewer.implementationStatus, 'IMPLEMENTED');
+  assert.equal(reviewer.testStatus, 'PASSED');
+  assert.equal(reviewer.testType, 'AUTOMATED');
+  const cameraMovement = payload.records.find(
+    (record) => record.key === 'camera_movement_detection'
+  );
+  assert.equal(cameraMovement.testStatus, 'PASSED');
+  assert.equal(cameraMovement.testType, 'SYNTHETIC');
+  assert.equal(cameraMovement.externalStatus, 'EXTERNALLY UNVERIFIED');
+
+  const updateResponse = await fetch(
+    apiUrl('/api/validation/camera_movement_detection'),
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        testStatus: 'PASSED',
+        testType: 'REAL CAMERA',
+        externalStatus: 'EXTERNALLY UNVERIFIED',
+        testedBy: 'Test operator',
+        evidence: 'Test log reference',
+        notes: 'Physical test completed.',
+      }),
+    }
+  );
+  assert.equal(updateResponse.status, 200);
+  const updated = await updateResponse.json();
+  assert.equal(updated.record.testStatus, 'PASSED');
+  assert.ok(updated.record.testedAt);
+
+  const missingEvidenceResponse = await fetch(
+    apiUrl('/api/validation/speed_estimation'),
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        testStatus: 'PASSED',
+        testType: 'REAL CAMERA',
+        externalStatus: 'EXTERNALLY UNVERIFIED',
+        testedBy: 'Test operator',
+        evidence: '',
+      }),
+    }
+  );
+  assert.equal(missingEvidenceResponse.status, 400);
+});
+
+test('camera movement invalidates calibration and disables speed generation', async () => {
+  const cameraResult = db.prepare(`
+    INSERT INTO cameras (
+      camera_code, name, source_type, status, calibrated,
+      calibration_quality, created_at, updated_at
+    ) VALUES (?, 'Motion Test Camera', 'Webcam', 'Configured', 1, 'Valid', ?, ?)
+  `).run(
+    `MOTION-${process.pid}`,
+    new Date().toISOString(),
+    new Date().toISOString()
+  );
+  const cameraId = Number(cameraResult.lastInsertRowid);
+  const version = `CAL-MOTION-${process.pid}`;
+  db.prepare(`
+    INSERT INTO camera_calibrations (
+      camera_id, image_width, image_height, homography_json,
+      calibration_points_json, quality, calibrated_at, version,
+      camera_signature_json, test_result_json, active
+    ) VALUES (?, 640, 360, ?, ?, 'Valid', ?, ?, ?, ?, 1)
+  `).run(
+    cameraId,
+    JSON.stringify([[0.1, 0, 0], [0, 0.1, 0], [0, 0, 1]]),
+    JSON.stringify({
+      imagePoints: [[0, 0], [640, 0], [640, 360], [0, 360]],
+      worldPoints: [[0, 0], [10, 0], [10, 5], [0, 5]],
+    }),
+    new Date().toISOString(),
+    version,
+    JSON.stringify({
+      deviceId: 'motion-test',
+      facingMode: 'environment',
+      width: 640,
+      height: 360,
+    }),
+    JSON.stringify({ passed: true, status: 'PASS' })
+  );
+
+  const response = await fetch(apiUrl('/api/live/detect'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      image: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ',
+      cameraId,
+      cameraLabel: 'Motion Test Camera',
+      confidence: 0.25,
+      sessionId: 'motion-test-session',
+      cameraStable: true,
+      cameraSignature: {
+        deviceId: 'motion-test',
+        facingMode: 'environment',
+        width: 640,
+        height: 360,
+      },
+    }),
+  });
+
+  test('recorded video validation upload, processing, and report work', async () => {
+    const form = new FormData();
+    form.append(
+      'video',
+      new Blob([Buffer.from('synthetic integration fixture')], { type: 'video/mp4' }),
+      'synthetic.mp4'
+    );
+    form.append('videoIdentifier', 'SYNTHETIC-VIDEO-001');
+    form.append('testerName', 'Synthetic Test Operator');
+    form.append('testScenario', 'Synthetic integration fixture');
+    form.append('sourceClassification', 'SYNTHETIC TEST FOOTAGE');
+
+    const uploadResponse = await fetch(apiUrl('/api/video-validation/upload'), {
+      method: 'POST',
+      body: form,
+    });
+
+    test('recorded movement invalidates associated camera calibration', async () => {
+      const cameraResult = db.prepare(`
+        INSERT INTO cameras (
+          camera_code, name, source_type, status, calibrated,
+          calibration_quality, created_at, updated_at
+        ) VALUES (?, 'Recorded Validation Camera', 'Webcam', 'Configured', 1, 'Valid', ?, ?)
+      `).run(
+        `RECORDED-CAM-${process.pid}`,
+        new Date().toISOString(),
+        new Date().toISOString()
+      );
+      const cameraId = Number(cameraResult.lastInsertRowid);
+      const version = `CAL-RECORDED-${process.pid}`;
+      db.prepare(`
+        INSERT INTO camera_calibrations (
+          camera_id, image_width, image_height, homography_json,
+          calibration_points_json, quality, calibrated_at, version,
+          camera_signature_json, test_result_json, active
+        ) VALUES (?, 640, 360, ?, ?, 'Valid', ?, ?, ?, ?, 1)
+      `).run(
+        cameraId,
+        JSON.stringify([[0.1, 0, 0], [0, 0.1, 0], [0, 0, 1]]),
+        JSON.stringify({
+          imagePoints: [[0, 0], [640, 0], [640, 360], [0, 360]],
+          worldPoints: [[0, 0], [10, 0], [10, 5], [0, 5]],
+        }),
+        new Date().toISOString(),
+        version,
+        JSON.stringify({
+          deviceId: 'recorded-validation',
+          facingMode: 'environment',
+          width: 640,
+          height: 360,
+        }),
+        JSON.stringify({ passed: true, status: 'PASS' })
+      );
+
+      const form = new FormData();
+      form.append(
+        'video',
+        new Blob([Buffer.from('synthetic movement fixture')], { type: 'video/mp4' }),
+        'movement.mp4'
+      );
+      form.append('videoIdentifier', 'RECORDED-MOVEMENT-001');
+      form.append('testerName', 'Synthetic Test Operator');
+      form.append('sourceClassification', 'SYNTHETIC TEST FOOTAGE');
+      form.append('cameraId', String(cameraId));
+      const uploadResponse = await fetch(apiUrl('/api/video-validation/upload'), {
+        method: 'POST',
+        body: form,
+      });
+      assert.equal(uploadResponse.status, 201);
+      const uploaded = await uploadResponse.json();
+      const processResponse = await fetch(
+        apiUrl(`/api/video-validation/${uploaded.run.id}/process`),
+        { method: 'POST' }
+      );
+      assert.equal(processResponse.status, 202);
+
+      let run = null;
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        const runsResponse = await fetch(apiUrl('/api/video-validation'));
+        const runsPayload = await runsResponse.json();
+        run = runsPayload.runs.find((item) => item.id === uploaded.run.id);
+        if (run?.status === 'Completed') break;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(run);
+      assert.equal(run.camera_movement_status, 'CAMERA MOVEMENT DETECTED');
+      assert.equal(run.calibration_invalidated, 1);
+      assert.equal(run.calibration_valid, 0);
+      assert.equal(run.speed_generation_disabled, 1);
+      assert.equal(run.challan_generation_disabled, 1);
+
+      const calibration = db.prepare(`
+        SELECT active FROM camera_calibrations
+        WHERE camera_id = ? AND version = ?
+      `).get(cameraId, version);
+      assert.equal(calibration.active, 0);
+      const camera = db.prepare(
+        'SELECT calibrated, status FROM cameras WHERE id = ?'
+      ).get(cameraId);
+      assert.equal(camera.calibrated, 0);
+      assert.equal(camera.status, 'Not Configured');
+
+      const reportResponse = await fetch(
+        apiUrl(`/api/video-validation/${uploaded.run.id}/report`)
+      );
+      const report = await reportResponse.json();
+      assert.equal(report.calibrationInvalidated, true);
+      assert.equal(report.calibrationValidity, 'INVALID');
+      assert.equal(report.movementDetectionTimestampsSeconds[0], 0);
+    });
+    assert.equal(uploadResponse.status, 201);
+    const uploaded = await uploadResponse.json();
+    assert.equal(uploaded.run.status, 'Queued');
+    assert.equal(uploaded.run.camera_movement_status, 'NOT TESTED');
+
+    const processResponse = await fetch(
+      apiUrl(`/api/video-validation/${uploaded.run.id}/process`),
+      { method: 'POST' }
+    );
+    assert.equal(processResponse.status, 202);
+
+    let completedRun = null;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const runsResponse = await fetch(apiUrl('/api/video-validation'));
+      const runsPayload = await runsResponse.json();
+      completedRun = runsPayload.runs.find((run) => run.id === uploaded.run.id);
+      if (completedRun?.status === 'Completed') break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(completedRun);
+    assert.equal(completedRun.status, 'Completed');
+    assert.equal(completedRun.progress, 100);
+    assert.equal(completedRun.camera_movement_status, 'STABLE');
+    assert.equal(completedRun.speed_generation_disabled, 1);
+    assert.equal(completedRun.challan_generation_disabled, 1);
+
+    const reportResponse = await fetch(
+      apiUrl(`/api/video-validation/${uploaded.run.id}/report`)
+    );
+    assert.equal(reportResponse.status, 200);
+    const report = await reportResponse.json();
+    assert.equal(report.reportType, 'RECORDED CAMERA VIDEO VALIDATION');
+    assert.equal(report.videoIdentifier, 'SYNTHETIC-VIDEO-001');
+    assert.equal(report.testDate, completedRun.completed_at);
+    assert.equal(report.sourceClassification, 'SYNTHETIC TEST FOOTAGE');
+    assert.ok(report.limitations.some((item) =>
+      item.includes('does not prove real-world enforcement accuracy')
+    ));
+
+    const observationsResponse = await fetch(
+      apiUrl(`/api/video-validation/${uploaded.run.id}`),
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          testerName: 'Synthetic Test Operator',
+          falsePositiveObservations: 'Synthetic frame observation',
+        }),
+      }
+    );
+    assert.equal(observationsResponse.status, 200);
+    const observationsPayload = await observationsResponse.json();
+    assert.equal(
+      observationsPayload.run.false_positive_observations,
+      'Synthetic frame observation'
+    );
+
+    const refreshedResponse = await fetch(apiUrl('/api/video-validation'));
+    const refreshedPayload = await refreshedResponse.json();
+    const refreshedRun = refreshedPayload.runs.find(
+      (run) => run.id === uploaded.run.id
+    );
+    assert.equal(
+      refreshedRun.false_positive_observations,
+      'Synthetic frame observation'
+    );
+  });
+  assert.equal(response.status, 200);
+  const payload = await response.json();
+  assert.equal(payload.calibrationStatus, 'CAMERA MOVEMENT DETECTED');
+  assert.equal(payload.speedChallanEnabled, false);
+  assert.equal(payload.calibrationInvalidated, true);
+
+  const activeCalibration = db.prepare(`
+    SELECT active FROM camera_calibrations
+    WHERE camera_id = ? AND version = ?
+  `).get(cameraId, version);
+  assert.equal(activeCalibration.active, 0);
+  const camera = db.prepare('SELECT calibrated, status FROM cameras WHERE id = ?')
+    .get(cameraId);
+  assert.equal(camera.calibrated, 0);
+  assert.equal(camera.status, 'Not Configured');
+  const violationCount = db.prepare(
+    'SELECT COUNT(*) AS count FROM violations WHERE camera_id = ?'
+  ).get(cameraId).count;
+  assert.equal(violationCount, 0);
+
+  const repeatResponse = await fetch(apiUrl('/api/live/detect'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      image: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ',
+      cameraId,
+      cameraLabel: 'Motion Test Camera',
+      sessionId: 'motion-test-session',
+      cameraStable: true,
+      cameraSignature: {
+        deviceId: 'motion-test',
+        facingMode: 'environment',
+        width: 640,
+        height: 360,
+      },
+    }),
+  });
+  assert.equal(repeatResponse.status, 200);
+  const repeatPayload = await repeatResponse.json();
+  assert.equal(repeatPayload.calibrationStatus, 'CAMERA MOVEMENT DETECTED');
+  assert.equal(repeatPayload.speedChallanEnabled, false);
+  assert.equal(repeatPayload.calibrationInvalidated, false);
 });
 
 test('road segment, limit, and camera management APIs work', async () => {
@@ -51,6 +458,117 @@ test('road segment, limit, and camera management APIs work', async () => {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: 'Test Road', location: 'Test location' }),
+  });
+
+  test('valid calibrated overspeed creates a review event and approval creates one challan', async () => {
+    const cameraResult = db.prepare(`
+      INSERT INTO cameras (
+        camera_code, name, source_type, status, calibrated,
+        calibration_quality, created_at, updated_at
+      ) VALUES (?, 'Overspeed Test Camera', 'Webcam', 'Configured', 1, 'Valid', ?, ?)
+    `).run(
+      `OVERSPEED-${process.pid}`,
+      new Date().toISOString(),
+      new Date().toISOString()
+    );
+    const cameraId = Number(cameraResult.lastInsertRowid);
+    const version = `CAL-OVERSPEED-${process.pid}`;
+    db.prepare(`
+      INSERT INTO camera_calibrations (
+        camera_id, image_width, image_height, homography_json,
+        calibration_points_json, quality, calibrated_at, version,
+        camera_signature_json, test_result_json, active
+      ) VALUES (?, 640, 360, ?, ?, 'Valid', ?, ?, ?, ?, 1)
+    `).run(
+      cameraId,
+      JSON.stringify([[0.1, 0, 0], [0, 0.1, 0], [0, 0, 1]]),
+      JSON.stringify({
+        imagePoints: [[0, 0], [640, 0], [640, 360], [0, 360]],
+        worldPoints: [[0, 0], [10, 0], [10, 5], [0, 5]],
+      }),
+      new Date().toISOString(),
+      version,
+      JSON.stringify({
+        deviceId: 'overspeed-test',
+        facingMode: 'environment',
+        width: 640,
+        height: 360,
+      }),
+      JSON.stringify({ passed: true, status: 'PASS' })
+    );
+
+    const settingsResponse = await fetch(apiUrl('/api/settings'), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        defaultSpeedLimitKmh: 80,
+        defaultLimitSource: 'Automated test limit',
+        defaultLimitEffectiveFrom: '2026-01-01',
+        detectionConfidence: 0.25,
+        ocrConfidence: 0.75,
+      }),
+    });
+    assert.equal(settingsResponse.status, 200);
+
+    const detectionResponse = await fetch(apiUrl('/api/live/detect'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        image: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ',
+        cameraId,
+        cameraLabel: 'Overspeed Test Camera',
+        sessionId: 'overspeed-test-session',
+        cameraStable: true,
+        cameraSignature: {
+          deviceId: 'overspeed-test',
+          facingMode: 'environment',
+          width: 640,
+          height: 360,
+        },
+      }),
+    });
+    assert.equal(detectionResponse.status, 200);
+    const detectionPayload = await detectionResponse.json();
+    assert.equal(detectionPayload.violationCreated, true);
+
+    const violationsResponse = await fetch(apiUrl('/api/violations'));
+    const violationsPayload = await violationsResponse.json();
+    const violation = violationsPayload.violations.find(
+      (item) => item.camera_id === cameraId
+    );
+    assert.ok(violation);
+    assert.equal(violation.status, 'Plate Verification Required');
+    assert.equal(violation.measured_speed_kmh, 90);
+
+    const approveResponse = await fetch(
+      apiUrl(`/api/violations/${violation.id}`),
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          decision: 'Approved',
+          registrationNumber: 'MH12AB1234',
+          reason: 'Automated QA approval.',
+        }),
+      }
+    );
+    assert.equal(approveResponse.status, 200);
+    const approved = await approveResponse.json();
+    assert.ok(approved.challanId);
+
+    const repeatResponse = await fetch(
+      apiUrl(`/api/violations/${violation.id}`),
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          decision: 'Approved',
+          registrationNumber: 'MH12AB1234',
+        }),
+      }
+    );
+    const repeated = await repeatResponse.json();
+    assert.equal(repeated.challanId, approved.challanId);
   });
   assert.equal(segmentResponse.status, 201);
   const segmentPayload = await segmentResponse.json();
@@ -86,7 +604,7 @@ test('dashboard reports database counts without fabricated live activity', async
   assert.equal(response.status, 200);
   const payload = await response.json();
   assert.equal(payload.activeCameraCount, 0);
-  assert.equal(payload.violationCandidates, 0);
+  assert.equal(payload.violationCandidates, 1);
   assert.equal(payload.pendingReviews, 0);
 });
 

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { VALIDATION_FEATURES } from './validation.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -80,6 +81,8 @@ db.exec(`
     version TEXT,
     camera_signature_json TEXT,
     test_result_json TEXT,
+    road_dimensions_json TEXT,
+    validity_status TEXT NOT NULL DEFAULT 'TEST REQUIRED',
     active INTEGER NOT NULL DEFAULT 1,
     FOREIGN KEY (camera_id) REFERENCES cameras(id) ON DELETE CASCADE
   );
@@ -207,7 +210,116 @@ db.exec(`
     ocr_confidence,
     updated_at
   ) VALUES (1, 0.25, 0.75, CURRENT_TIMESTAMP);
+
+  CREATE TABLE IF NOT EXISTS validation_records (
+    feature_key TEXT PRIMARY KEY,
+    implementation_status TEXT NOT NULL,
+    test_status TEXT NOT NULL DEFAULT 'NOT TESTED',
+    test_type TEXT NOT NULL DEFAULT 'NOT RECORDED',
+    external_status TEXT NOT NULL,
+    tested_at TEXT,
+    tested_by TEXT,
+    evidence TEXT,
+    notes TEXT,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS recorded_video_validations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    video_identifier TEXT NOT NULL,
+    tester_name TEXT NOT NULL,
+    test_scenario TEXT,
+    source_name TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    camera_id INTEGER,
+    status TEXT NOT NULL DEFAULT 'Queued',
+    progress REAL NOT NULL DEFAULT 0,
+    processed_frames INTEGER NOT NULL DEFAULT 0,
+    frame_count INTEGER,
+    fps REAL,
+    frame_width INTEGER,
+    frame_height INTEGER,
+    source_classification TEXT NOT NULL DEFAULT 'UNCLASSIFIED',
+    camera_movement_status TEXT NOT NULL DEFAULT 'NOT TESTED',
+    movement_detected INTEGER NOT NULL DEFAULT 0,
+    movement_timestamps_json TEXT,
+    movement_frames_json TEXT,
+    false_positive_observations TEXT,
+    calibration_valid INTEGER,
+    calibration_invalidated INTEGER NOT NULL DEFAULT 0,
+    calibration_version TEXT,
+    speed_generation_disabled INTEGER NOT NULL DEFAULT 1,
+    challan_generation_disabled INTEGER NOT NULL DEFAULT 1,
+    report_json TEXT,
+    error_message TEXT,
+    failure_stage TEXT,
+    created_at TEXT NOT NULL,
+    completed_at TEXT,
+    FOREIGN KEY (camera_id) REFERENCES cameras(id) ON DELETE SET NULL
+  );
 `);
+
+const recordedValidationColumns = db.prepare(
+  'PRAGMA table_info(recorded_video_validations)'
+).all();
+for (const [name, definition] of [
+  ['calibration_invalidated', 'INTEGER NOT NULL DEFAULT 0'],
+  ['source_classification', "TEXT NOT NULL DEFAULT 'UNCLASSIFIED'"],
+  ['failure_stage', 'TEXT'],
+]) {
+  if (!recordedValidationColumns.some((column) => column.name === name)) {
+    db.exec(`
+      ALTER TABLE recorded_video_validations
+      ADD COLUMN ${name} ${definition}
+    `);
+  }
+}
+
+const validationColumns = db.prepare('PRAGMA table_info(validation_records)').all();
+if (!validationColumns.some((column) => column.name === 'test_type')) {
+  db.exec(`
+    ALTER TABLE validation_records
+    ADD COLUMN test_type TEXT NOT NULL DEFAULT 'NOT RECORDED'
+  `);
+}
+
+const insertValidationRecord = db.prepare(`
+  INSERT OR IGNORE INTO validation_records (
+    feature_key, implementation_status, test_status, test_type, external_status,
+    tested_at, tested_by, evidence, notes, updated_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, CURRENT_TIMESTAMP)
+`);
+
+const updateInitialValidationRecord = db.prepare(`
+  UPDATE validation_records
+  SET test_status = ?, test_type = ?, tested_at = ?, tested_by = ?, evidence = ?,
+      updated_at = CURRENT_TIMESTAMP
+  WHERE feature_key = ? AND test_status = 'NOT TESTED'
+`);
+
+for (const feature of VALIDATION_FEATURES) {
+  const initialTestStatus = feature.initialTestStatus || 'NOT TESTED';
+  insertValidationRecord.run(
+    feature.key,
+    feature.implementationStatus,
+    initialTestStatus,
+    feature.initialTestType || 'NOT RECORDED',
+    feature.externalStatus,
+    initialTestStatus === 'PASSED' ? new Date().toISOString() : null,
+    feature.initialTestedBy || null,
+    feature.initialEvidence || null
+  );
+  if (initialTestStatus === 'PASSED') {
+    updateInitialValidationRecord.run(
+      initialTestStatus,
+      feature.initialTestType || 'NOT RECORDED',
+      new Date().toISOString(),
+      feature.initialTestedBy || null,
+      feature.initialEvidence || null,
+      feature.key
+    );
+  }
+}
 
 // Backward-compatible migration: add the demo challan column to existing
 // databases without touching any stored readings. Safe to run repeatedly.
@@ -245,6 +357,8 @@ for (const [name, definition] of [
   ['version', 'TEXT'],
   ['camera_signature_json', 'TEXT'],
   ['test_result_json', 'TEXT'],
+  ['road_dimensions_json', 'TEXT'],
+  ['validity_status', "TEXT NOT NULL DEFAULT 'TEST REQUIRED'"],
 ]) {
   if (!calibrationColumns.some((column) => column.name === name)) {
     db.exec(`ALTER TABLE camera_calibrations ADD COLUMN ${name} ${definition}`);

@@ -16,6 +16,15 @@ app.use(cors({
 }));
 app.use(express.json({ limit: '1mb' }));
 
+app.get('/', (_req, res) => {
+  res.json({
+    status: 'ok',
+    project: SERVER_CONFIG.projectName,
+    frontendUrl: process.env.FRONTEND_URL || null,
+    healthUrl: '/api/health',
+  });
+});
+
 app.get('/api/health', (_req, res) => {
   const liveCameraCount = db.prepare(
     "SELECT COUNT(*) AS count FROM cameras WHERE status = 'Active'"

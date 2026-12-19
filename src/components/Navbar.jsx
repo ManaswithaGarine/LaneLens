@@ -4,6 +4,7 @@ const NAV_ITEMS = [
   { to: '/', label: 'Monitor', end: true },
   { to: '/challans', label: 'Challans' },
   { to: '/settings', label: 'Settings' },
+  { to: '/video-validation', label: 'Video Validation' },
 ];
 
 export default function Navbar({ pendingReviewCount = 0 }) {

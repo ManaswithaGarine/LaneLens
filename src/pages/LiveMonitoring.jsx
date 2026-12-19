@@ -11,9 +11,11 @@ import {
   calibrateCamera,
   detectLiveFrame,
   fetchCameraCalibration,
+  fetchBackendHealth,
   fetchCameras,
   fetchLiveDetections,
   fetchSettings,
+  fetchProcessingHealth,
   invalidateCameraCalibration,
   testCameraCalibration,
 } from '../services/operationsService';
@@ -22,6 +24,27 @@ function statusClass(status) {
   if (status === 'streaming') return 'status-normal';
   if (status === 'error') return 'status-rejected';
   return 'status-pending-review';
+}
+
+const CALIBRATION_POINT_LABELS = [
+  'Top-left',
+  'Top-right',
+  'Bottom-right',
+  'Bottom-left',
+];
+
+function calibrationPointOrderError(points) {
+  if (points.length !== 4) return 'Click four points before saving calibration.';
+  const [topLeft, topRight, bottomRight, bottomLeft] = points;
+  if (
+    topLeft.x >= topRight.x ||
+    topLeft.y >= bottomLeft.y ||
+    topRight.y >= bottomRight.y ||
+    bottomLeft.x >= bottomRight.x
+  ) {
+    return 'Point order is incorrect. Click top-left, top-right, bottom-right, then bottom-left.';
+  }
+  return null;
 }
 
 export default function LiveMonitoring() {
@@ -64,9 +87,19 @@ export default function LiveMonitoring() {
   const [testMode, setTestMode] = useState(false);
   const [calibrationDetails, setCalibrationDetails] = useState(null);
   const [calibrationTest, setCalibrationTest] = useState(null);
+  const [calibrationFrameDimensions, setCalibrationFrameDimensions] =
+    useState(null);
+  const [roadWidthMetres, setRoadWidthMetres] = useState('');
+  const [roadLengthMetres, setRoadLengthMetres] = useState('');
+  const [calibrationPointError, setCalibrationPointError] = useState(null);
   const [calibrationBusy, setCalibrationBusy] = useState(false);
+  const [calibrationAction, setCalibrationAction] = useState(null);
   const [calibrationVersion, setCalibrationVersion] = useState(null);
   const [speedChallanEnabled, setSpeedChallanEnabled] = useState(false);
+  const [cameraMotionStatus, setCameraMotionStatus] = useState('INSUFFICIENT DATA');
+  const [backendStatus, setBackendStatus] = useState('checking');
+  const [cvStatus, setCvStatus] = useState('checking');
+  const [modelStatus, setModelStatus] = useState('checking');
 
   const selectedCamera = cameras.find((camera) => String(camera.id) === String(cameraId));
 
@@ -81,6 +114,24 @@ export default function LiveMonitoring() {
     setSettings(settingsData.settings);
     setRecent(liveData.detections || []);
     if (!cameraId && configured.length) setCameraId(String(configured[0].id));
+  }
+
+  async function refreshServiceStatus() {
+    try {
+      await fetchBackendHealth();
+      setBackendStatus('connected');
+    } catch {
+      setBackendStatus('disconnected');
+    }
+    try {
+      const cvHealth = await fetchProcessingHealth();
+      setCvStatus(cvHealth.status === 'ok' ? 'connected' : 'degraded');
+      setModelStatus(cvHealth.modelLoaded ? 'loaded' : 'not loaded');
+    } catch (err) {
+      setCvStatus('disconnected');
+      setModelStatus('unknown');
+      setError(err.message);
+    }
   }
 
   async function loadCalibration(id) {
@@ -118,12 +169,12 @@ export default function LiveMonitoring() {
       active
         ? testResult?.passed
           ? cameraStable
-            ? 'CALIBRATED'
+            ? 'CAMERA MOTION UNKNOWN'
             : 'CALIBRATION REQUIRED'
           : 'CALIBRATION TEST REQUIRED'
         : 'NOT CALIBRATED'
     );
-    setSpeedChallanEnabled(Boolean(active && testResult?.passed && cameraStable));
+    setSpeedChallanEnabled(false);
   }
 
   async function enumerateDevices() {
@@ -147,6 +198,9 @@ export default function LiveMonitoring() {
     setCameraMessage('Camera stopped and released.');
     setDetections([]);
     setSpeedMeasurements([]);
+    setCameraMotionStatus('INSUFFICIENT DATA');
+    setCameraStable(false);
+    cameraStableRef.current = false;
   }
 
   function drawDetections(payload) {
@@ -180,7 +234,7 @@ export default function LiveMonitoring() {
   async function processFrame() {
     if (processingRef.current) return;
     const video = videoRef.current;
-    if (!video || video.readyState < 2 || !cameraId) return;
+    if (!video || video.readyState < 2) return;
     processingRef.current = true;
     try {
       const frameCanvas = document.createElement('canvas');
@@ -195,7 +249,7 @@ export default function LiveMonitoring() {
       );
       const payload = await detectLiveFrame({
         image: frameCanvas.toDataURL('image/jpeg', 0.72),
-        cameraId: Number(cameraId),
+        cameraId: cameraId ? Number(cameraId) : null,
         cameraLabel: selectedCamera?.name || 'Browser camera',
         confidence: settings?.detectionConfidence ?? 0.25,
         timestamp: new Date().toISOString(),
@@ -211,6 +265,13 @@ export default function LiveMonitoring() {
       setSpeedChallanEnabled(Boolean(payload.speedChallanEnabled));
       setCalibrationTest(payload.testResult || null);
       setViolationCreated(Boolean(payload.violationCreated));
+      setCameraMotionStatus(payload.cameraMotionStatus || 'INSUFFICIENT DATA');
+      if (payload.calibrationInvalidated) {
+        setCalibrationDetails(null);
+        setCalibrationTest(null);
+        setCalibrationVersion(null);
+        setCameraStable(false);
+      }
       if (canvasRef.current) {
         canvasRef.current.width = video.videoWidth;
         canvasRef.current.height = video.videoHeight;
@@ -227,11 +288,6 @@ export default function LiveMonitoring() {
   }
 
   async function startCamera() {
-    if (!cameraId) {
-      setCameraStatus('error');
-      setCameraMessage('Configure a camera in Settings before starting.');
-      return;
-    }
     if (!navigator.mediaDevices?.getUserMedia) {
       setCameraStatus('error');
       setCameraMessage('This browser does not support camera access.');
@@ -258,6 +314,18 @@ export default function LiveMonitoring() {
       });
       streamRef.current = stream;
       const videoTrack = stream.getVideoTracks()[0];
+      if (!videoTrack) {
+        stream.getTracks().forEach((track) => track.stop());
+        throw new Error('No camera video track was returned.');
+      }
+      videoTrack.addEventListener('ended', () => {
+        streamRef.current = null;
+        if (videoRef.current) videoRef.current.srcObject = null;
+        setCameraStatus('error');
+        setCameraMessage('The camera disconnected. Reconnect it and restart the camera.');
+        setDetections([]);
+        setSpeedMeasurements([]);
+      });
       const trackSettings = videoTrack?.getSettings?.() || {};
       cameraSignatureRef.current = {
         deviceId: trackSettings.deviceId || selectedDeviceRef.current || null,
@@ -280,6 +348,10 @@ export default function LiveMonitoring() {
         setCameraMessage('Camera permission denied. Allow camera access in browser settings.');
       } else if (err.name === 'NotFoundError' || err.name === 'OverconstrainedError') {
         setCameraMessage('The selected camera is unavailable.');
+      } else if (err.name === 'NotReadableError') {
+        setCameraMessage('The camera is already in use by another application.');
+      } else if (err.name === 'SecurityError') {
+        setCameraMessage('Camera access is blocked. Use localhost or HTTPS.');
       } else {
         setCameraMessage(err.message || 'Camera could not be started.');
       }
@@ -304,6 +376,7 @@ export default function LiveMonitoring() {
       setCameraStable(false);
       setCalibrationStatus('CALIBRATION INVALID');
       setSpeedChallanEnabled(false);
+      setCameraMotionStatus('INSUFFICIENT DATA');
       stopCamera();
       window.setTimeout(startCamera, 200);
     }
@@ -319,6 +392,17 @@ export default function LiveMonitoring() {
       context.clearRect(0, 0, canvas.width, canvas.height);
       context.drawImage(image, 0, 0);
       const points = testMode ? testPoints : calibrationPoints;
+      if (points.length === 4) {
+        context.beginPath();
+        context.moveTo(points[0].x, points[0].y);
+        points.slice(1).forEach((point) => context.lineTo(point.x, point.y));
+        context.closePath();
+        context.fillStyle = 'rgba(37, 99, 235, 0.12)';
+        context.fill();
+        context.strokeStyle = '#2563eb';
+        context.lineWidth = 3;
+        context.stroke();
+      }
       points.forEach((point, index) => {
         context.fillStyle = testMode ? '#f59e0b' : '#2563eb';
         context.beginPath();
@@ -332,18 +416,25 @@ export default function LiveMonitoring() {
 
     function captureCalibrationFrame() {
       const video = videoRef.current;
-      const canvas = calibrationCanvasRef.current;
-      if (!video || video.readyState < 2 || !canvas) {
+      if (!video || video.readyState < 2) {
         setError('Start the camera and wait for a live frame before capturing.');
         return;
       }
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.min(video.videoWidth, 640);
+      canvas.height = Math.round(canvas.width * video.videoHeight / video.videoWidth);
       canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
       setCalibrationFrame(canvas.toDataURL('image/jpeg', 0.92));
+      setCalibrationFrameDimensions({
+        width: canvas.width,
+        height: canvas.height,
+      });
       setCalibrationPoints([]);
       setTestPoints([]);
       setTestMode(false);
+      setCalibrationPointError(null);
+      setRoadWidthMetres('');
+      setRoadLengthMetres('');
       setError(null);
     }
 
@@ -356,10 +447,57 @@ export default function LiveMonitoring() {
         y: (event.clientY - rect.top) * canvas.height / rect.height,
       };
       if (testMode) {
-        setTestPoints((current) => current.length >= 2 ? [point] : [...current, point]);
+        setTestPoints((current) => {
+          const duplicate = current.some(
+            (item) => Math.hypot(item.x - point.x, item.y - point.y) < 2
+          );
+          if (duplicate) {
+            setCalibrationPointError('Choose two different test points.');
+            return current;
+          }
+          setCalibrationPointError(null);
+          return current.length >= 2 ? [point] : [...current, point];
+        });
       } else {
-        setCalibrationPoints((current) => current.length >= 4 ? [point] : [...current, point]);
+        setCalibrationPoints((current) => {
+          const duplicate = current.some(
+            (item) => Math.hypot(item.x - point.x, item.y - point.y) < 2
+          );
+          if (duplicate) {
+            setCalibrationPointError('Choose four distinct points.');
+            return current;
+          }
+          const next =
+            current.length >= 4 ? [point] : [...current, point];
+          setCalibrationPointError(
+            next.length === 4 ? calibrationPointOrderError(next) : null
+          );
+          return next;
+        });
       }
+    }
+
+    function applyMeasuredDimensions() {
+      const width = Number(roadWidthMetres);
+      const length = Number(roadLengthMetres);
+      if (
+        !Number.isFinite(width) ||
+        !Number.isFinite(length) ||
+        width <= 0 ||
+        length <= 0
+      ) {
+        setError(
+          'Enter positive measured road width and length in metres. Do not estimate them.'
+        );
+        return;
+      }
+      setWorldPoints([
+        { x: '0', y: '0' },
+        { x: String(width), y: '0' },
+        { x: String(width), y: String(length) },
+        { x: '0', y: String(length) },
+      ]);
+      setError(null);
     }
 
     function validQuadrilateral(points) {
@@ -386,8 +524,17 @@ export default function LiveMonitoring() {
 
     async function saveCalibration() {
       setError(null);
+      if (!calibrationFrame || !calibrationFrameDimensions) {
+        setError('Capture a live reference frame before saving calibration.');
+        return;
+      }
       if (!cameraId || !cameraSignatureRef.current) {
-        setError('Start the selected camera before calibrating.');
+        setError('Select a camera and start its actual camera preview before calibrating.');
+        return;
+      }
+      const pointOrderError = calibrationPointOrderError(calibrationPoints);
+      if (pointOrderError) {
+        setError(pointOrderError);
         return;
       }
       if (!validQuadrilateral(calibrationPoints)) {
@@ -411,16 +558,45 @@ export default function LiveMonitoring() {
         setError('World coordinates exceed the supported 1000 metre range.');
         return;
       }
+      const canvas = calibrationCanvasRef.current;
+      if (
+        !canvas ||
+        canvas.width !== calibrationFrameDimensions.width ||
+        canvas.height !== calibrationFrameDimensions.height
+      ) {
+        setError(
+          'The reference image dimensions changed. Capture the frame again before saving.'
+        );
+        return;
+      }
+      if (
+        calibrationPoints.some(
+          (point) =>
+            point.x < 0 ||
+            point.y < 0 ||
+            point.x > canvas.width ||
+            point.y > canvas.height
+        )
+      ) {
+        setError('Image coordinates are outside the captured reference image.');
+        return;
+      }
       setCalibrationBusy(true);
+      setCalibrationAction('save');
       try {
-        await calibrateCamera(cameraId, {
+        const calibrationResult = await calibrateCamera(cameraId, {
           imagePoints: calibrationPoints.map((point) => [point.x, point.y]),
           worldPoints: worldCoordinates,
           imageWidth: calibrationCanvasRef.current.width,
           imageHeight: calibrationCanvasRef.current.height,
           cameraSignature: cameraSignatureRef.current,
           calibratedBy: 'Administrator',
+          roadDimensions: {
+            widthMetres: Number(roadWidthMetres),
+            lengthMetres: Number(roadLengthMetres),
+          },
         });
+        setCalibrationVersion(calibrationResult.calibration?.version || null);
         await loadCalibration(cameraId);
         setCalibrationStatus('CALIBRATION TEST REQUIRED');
         setError(null);
@@ -428,6 +604,7 @@ export default function LiveMonitoring() {
         setError(err.message);
       } finally {
         setCalibrationBusy(false);
+        setCalibrationAction(null);
       }
     }
 
@@ -437,7 +614,17 @@ export default function LiveMonitoring() {
         setError('Select two test points and enter known distance and elapsed time.');
         return;
       }
+      if (
+        Math.hypot(
+          testPoints[0].x - testPoints[1].x,
+          testPoints[0].y - testPoints[1].y
+        ) < 2
+      ) {
+        setError('Choose two different start and end points.');
+        return;
+      }
       setCalibrationBusy(true);
+      setCalibrationAction('test');
       try {
         const data = await testCameraCalibration(cameraId, {
           testPoints: testPoints.map((point) => [point.x, point.y]),
@@ -458,6 +645,7 @@ export default function LiveMonitoring() {
         setError(err.message);
       } finally {
         setCalibrationBusy(false);
+        setCalibrationAction(null);
       }
     }
 
@@ -481,10 +669,19 @@ export default function LiveMonitoring() {
   useEffect(() => {
     cameraStableRef.current = cameraStable;
     if (calibrationDetails && calibrationTest?.passed) {
-      setCalibrationStatus(cameraStable ? 'CALIBRATED' : 'CALIBRATION REQUIRED');
-      setSpeedChallanEnabled(cameraStable);
+      const motionStable = cameraMotionStatus === 'STABLE';
+      setCalibrationStatus(
+        cameraStable
+          ? motionStable
+            ? 'CALIBRATED'
+            : 'CAMERA MOTION UNKNOWN'
+          : 'CALIBRATION REQUIRED'
+      );
+      setSpeedChallanEnabled(cameraStable && motionStable);
+    } else {
+      setSpeedChallanEnabled(false);
     }
-  }, [cameraStable]);
+  }, [cameraStable, cameraMotionStatus, calibrationDetails, calibrationTest]);
 
   useEffect(() => {
     drawCalibrationCanvas();
@@ -496,6 +693,7 @@ export default function LiveMonitoring() {
 
   useEffect(() => {
     loadData().catch((err) => setError(err.message));
+    refreshServiceStatus();
     enumerateDevices().catch(() => {});
     if (navigator.mediaDevices) {
       navigator.mediaDevices.addEventListener('devicechange', enumerateDevices);
@@ -600,10 +798,23 @@ export default function LiveMonitoring() {
 
         <aside className="monitor-sidebar">
           <section className="card">
+            <h2 className="card-title">Service status</h2>
+            <dl className="status-grid">
+              <div><dt>Backend</dt><dd>{backendStatus.toUpperCase()}</dd></div>
+              <div><dt>Computer vision</dt><dd>{cvStatus.toUpperCase()}</dd></div>
+              <div><dt>YOLO model</dt><dd>{modelStatus.toUpperCase()}</dd></div>
+              <div><dt>Camera</dt><dd>{cameraStatus === 'streaming' ? 'CONNECTED' : cameraStatus.toUpperCase()}</dd></div>
+            </dl>
+            <button className="btn btn-secondary" type="button" onClick={refreshServiceStatus}>
+              Refresh service status
+            </button>
+          </section>
+          <section className="card">
             <h2 className="card-title">Live status</h2>
             <dl className="status-grid">
               <div><dt>Calibration</dt><dd>{calibrationStatus}</dd></div>
               <div><dt>Calibration version</dt><dd>{calibrationVersion || '—'}</dd></div>
+              <div><dt>Camera motion</dt><dd>{cameraMotionStatus}</dd></div>
               <div><dt>Reference points</dt><dd>{calibrationPoints.length} / 4</dd></div>
               <div><dt>Challan generation</dt><dd>{speedChallanEnabled ? 'ENABLED' : 'DISABLED'}</dd></div>
               <div><dt>Speed limit</dt><dd>{applicableLimit ? `${applicableLimit.limitKmh} km/h` : 'NOT CONFIGURED'}</dd></div>
@@ -615,6 +826,16 @@ export default function LiveMonitoring() {
           <section className="card">
             <h2 className="card-title">Measured speed</h2>
             {!cameraStable && <p className="muted-copy">A stationary camera setup is required for speed measurement.</p>}
+            {cameraMotionStatus === 'MOVEMENT DETECTED' && (
+              <p className="alert alert-warning">
+                Camera movement detected. Speed and challan generation are disabled.
+              </p>
+            )}
+            {cameraMotionStatus === 'INSUFFICIENT DATA' && cameraStable && (
+              <p className="muted-copy">
+                Camera-motion status is not yet reliable. Keep the camera stationary and allow several frames.
+              </p>
+            )}
             {!selectedCamera?.calibrated && <p className="muted-copy">CALIBRATION REQUIRED before speed can be measured.</p>}
             {currentSpeed ? (
               <div className="speed-result">
@@ -661,10 +882,55 @@ export default function LiveMonitoring() {
             <p className="muted-copy">
               The camera must be fixed, stationary, and at the exact position used for monitoring.
             </p>
-            <label className="field-label">Real-world coordinates (metres)</label>
+            <div className="calibration-instructions">
+              <strong>Measure the real road area first</strong>
+              <p>
+                Use a measuring tape or verified road markings. Measure the width and length
+                of the exact road area shown by the four image points. Do not estimate or
+                enter image pixels as metres.
+              </p>
+            </div>
+            <label className="field-label">
+              Measured road width (metres)
+              <input
+                className="text-input"
+                type="number"
+                min="0.01"
+                step="0.01"
+                value={roadWidthMetres}
+                onChange={(event) => setRoadWidthMetres(event.target.value)}
+              />
+              <small>Enter the actual measured width of the selected road area.</small>
+            </label>
+            <label className="field-label">
+              Measured road length (metres)
+              <input
+                className="text-input"
+                type="number"
+                min="0.01"
+                step="0.01"
+                value={roadLengthMetres}
+                onChange={(event) => setRoadLengthMetres(event.target.value)}
+              />
+              <small>Enter the actual measured length of the selected road area.</small>
+            </label>
+            <button
+              className="btn btn-secondary"
+              type="button"
+              onClick={applyMeasuredDimensions}
+            >
+              Use my measured dimensions
+            </button>
+            <label className="field-label">
+              Real-world coordinates (metres)
+              <small>
+                These coordinates correspond to the four selected image points. X is
+                horizontal distance and Y is vertical distance.
+              </small>
+            </label>
             {worldPoints.map((point, index) => (
               <div className="world-coordinate-row" key={index}>
-                <span>Point {index + 1}</span>
+                <span>{CALIBRATION_POINT_LABELS[index]}</span>
                 <input
                   className="text-input"
                   type="number"
@@ -692,7 +958,8 @@ export default function LiveMonitoring() {
               </div>
             ))}
             <button className="btn btn-primary" type="button" onClick={saveCalibration} disabled={calibrationBusy}>
-              Save calibration
+              {calibrationAction === 'save' && <Loader2 size={16} className="spinner" />}
+              {calibrationAction === 'save' ? 'Saving calibration…' : 'Save calibration'}
             </button>
             <button className="btn btn-secondary" type="button" onClick={invalidateCalibration}>
               Camera moved / zoom changed — invalidate
@@ -716,6 +983,16 @@ export default function LiveMonitoring() {
                   Click four corners in order: top-left, top-right, bottom-right, bottom-left.
                   The selected points must form a convex quadrilateral.
                 </p>
+                {calibrationPointError && (
+                  <p className="alert alert-error">{calibrationPointError}</p>
+                )}
+                <div className="pixel-coordinate-list">
+                  {calibrationPoints.map((point, index) => (
+                    <span key={`${point.x}-${point.y}`}>
+                      {CALIBRATION_POINT_LABELS[index]}: ({point.x.toFixed(1)}, {point.y.toFixed(1)})
+                    </span>
+                  ))}
+                </div>
               </>
             )}
           </div>
@@ -724,8 +1001,14 @@ export default function LiveMonitoring() {
         <div className="calibration-test-panel">
           <h3>Independent calibration test</h3>
           <p className="muted-copy">
-            Move a reference object over a known measured distance. Select its start and end
-            positions on the captured frame and enter the independent distance and elapsed time.
+            This test checks whether the saved image-to-road mapping converts a known
+            reference movement into the correct speed. Move a reference object over a
+            measured distance, select its start and end positions on the reference image,
+            and enter the independently measured distance and elapsed time.
+          </p>
+          <p className="muted-copy">
+            A PASS means the test result is within 10% of the independent reference.
+            It does not prove real-world enforcement accuracy or legal traffic capability.
           </p>
           <div className="calibration-test-controls">
             <button className="btn btn-secondary" type="button" onClick={() => {
@@ -749,7 +1032,8 @@ export default function LiveMonitoring() {
                 onChange={(event) => setTestElapsed(event.target.value)} />
             </label>
             <button className="btn btn-primary" type="button" onClick={runCalibrationTest} disabled={calibrationBusy}>
-              Run test
+              {calibrationAction === 'test' && <Loader2 size={16} className="spinner" />}
+              {calibrationAction === 'test' ? 'Running test…' : 'Run test'}
             </button>
           </div>
           {calibrationTest && (
@@ -758,6 +1042,14 @@ export default function LiveMonitoring() {
               <span>Estimated: {calibrationTest.estimatedSpeedKmh} km/h</span>
               <span>Reference: {calibrationTest.referenceSpeedKmh} km/h</span>
               <span>Error: {calibrationTest.errorPercent}%</span>
+              {calibrationTest.failureReason && (
+                <span>{calibrationTest.failureReason}</span>
+              )}
+              <small>
+                Result: {calibrationTest.passed
+                  ? 'PASS — calibration test accepted'
+                  : 'FAIL — do not use this calibration for speed measurement'}
+              </small>
             </div>
           )}
         </div>

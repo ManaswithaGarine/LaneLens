@@ -6,6 +6,7 @@ import multer from 'multer';
 import { spawn } from 'node:child_process';
 import ffmpegPath from 'ffmpeg-static';
 import db from '../db.js';
+import { VALIDATION_FEATURES } from '../validation.js';
 import {
   getActiveCalibration,
   invalidateCalibration,
@@ -22,9 +23,11 @@ const storageDir = process.env.LANELENS_STORAGE_DIR
 const videoDir = path.join(storageDir, 'videos');
 const processedDir = path.join(storageDir, 'processed');
 const evidenceDir = path.join(storageDir, 'evidence');
+const previewDir = path.join(storageDir, 'previews');
 fs.mkdirSync(videoDir, { recursive: true });
 fs.mkdirSync(processedDir, { recursive: true });
 fs.mkdirSync(evidenceDir, { recursive: true });
+fs.mkdirSync(previewDir, { recursive: true });
 
 const videoUpload = multer({
   storage: multer.diskStorage({
@@ -118,6 +121,68 @@ function normalizeRegistration(value) {
     : '';
 }
 
+function parseJsonArray(value) {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function buildRecordedVideoReport(row) {
+  const summary = row.report_json
+    ? (() => {
+        try {
+          return JSON.parse(row.report_json);
+        } catch {
+          return {};
+        }
+      })()
+    : {};
+  return {
+    reportType: 'RECORDED CAMERA VIDEO VALIDATION',
+    testDate: row.completed_at || row.created_at,
+    videoIdentifier: row.video_identifier,
+    sourceName: row.source_name,
+    testerName: row.tester_name,
+    testScenario: row.test_scenario || null,
+    status: row.status,
+    cameraMovementStatus: row.camera_movement_status,
+    movementDetected: Boolean(row.movement_detected),
+    movementDetectionTimestampsSeconds: parseJsonArray(
+      row.movement_timestamps_json
+    ),
+    movementDetectionFrames: parseJsonArray(row.movement_frames_json),
+    falsePositiveObservations: row.false_positive_observations || null,
+    sourceClassification: row.source_classification || 'UNCLASSIFIED',
+    calibrationValidity:
+      row.calibration_valid == null
+        ? 'NOT CONFIGURED'
+        : row.calibration_valid
+          ? 'VALID'
+          : 'INVALID',
+    calibrationVersion: row.calibration_version || null,
+    calibrationInvalidated: Boolean(row.calibration_invalidated),
+    speedGenerationDisabled: Boolean(row.speed_generation_disabled),
+    challanGenerationDisabled: Boolean(row.challan_generation_disabled),
+    processedFrames: Number(row.processed_frames || 0),
+    frameCount: row.frame_count == null ? null : Number(row.frame_count),
+    fps: row.fps == null ? null : Number(row.fps),
+    frameWidth: row.frame_width == null ? null : Number(row.frame_width),
+    frameHeight: row.frame_height == null ? null : Number(row.frame_height),
+    observedResults: summary.observedResults || [],
+    limitations: [
+      'This report records uploaded recorded-camera footage only.',
+      'A recorded-video pass does not prove real-world enforcement accuracy.',
+      'The report does not establish legal traffic-enforcement capability.',
+      'The video validation mode does not generate speed or challan records.',
+      'Real-world camera placement, road geometry, and independent speed accuracy require separate physical validation.',
+    ],
+  };
+}
+
 function normalizeCalibrationRow(row) {
   if (!row) return null;
   return {
@@ -146,6 +211,11 @@ function normalizeCalibrationRow(row) {
       typeof (row.test_result ?? row.test_result_json) === 'string'
         ? (row.test_result ?? row.test_result_json)
         : JSON.stringify(row.test_result || row.test_result_json || null),
+    road_dimensions:
+      typeof (row.road_dimensions ?? row.road_dimensions_json) === 'string'
+        ? (row.road_dimensions ?? row.road_dimensions_json)
+        : JSON.stringify(row.road_dimensions || {}),
+    validity_status: row.validity_status || 'TEST REQUIRED',
   };
 }
 
@@ -155,7 +225,9 @@ function cameraSignatureMatches(saved, current) {
   const savedSignature = typeof saved === 'string' ? JSON.parse(saved) : saved;
   const stableKeys = ['deviceId', 'facingMode', 'width', 'height', 'zoom', 'orientation'];
   return stableKeys.every((key) => {
-    if (savedSignature[key] == null || current[key] == null) return true;
+    if (savedSignature[key] == null || current[key] == null) {
+      return key !== 'deviceId' && key !== 'facingMode';
+    }
     return String(savedSignature[key]) === String(current[key]);
   });
 }
@@ -164,12 +236,28 @@ async function loadActiveCalibration(cameraId) {
   if (usesPostgresCalibration()) {
     return normalizeCalibrationRow(await getActiveCalibration(cameraId));
   }
-  return db.prepare(`
+  const calibration = db.prepare(`
     SELECT * FROM camera_calibrations
     WHERE camera_id = ? AND active = 1
     ORDER BY id DESC
     LIMIT 1
   `).get(cameraId);
+  return normalizeCalibrationRow(calibration);
+}
+
+async function invalidateActiveCalibration(cameraId) {
+  if (usesPostgresCalibration()) {
+    await invalidateCalibration(cameraId);
+  } else {
+    db.prepare('UPDATE camera_calibrations SET active = 0 WHERE camera_id = ?')
+      .run(cameraId);
+  }
+  db.prepare(`
+    UPDATE cameras
+    SET calibrated = 0, calibration_quality = 'Invalidated',
+        status = 'Not Configured', updated_at = ?
+    WHERE id = ?
+  `).run(isoNow(), cameraId);
 }
 
 function isIndianPlate(value) {
@@ -247,6 +335,114 @@ router.get('/dashboard', (_req, res) => {
     pendingReviews: Number(pendingReviews),
     approvedDemoChallans: Number(approvedChallans),
     recentActivity,
+  });
+});
+
+router.get('/validation', (_req, res) => {
+  const rows = db.prepare(`
+    SELECT * FROM validation_records
+  `).all();
+  const rowsByKey = new Map(rows.map((row) => [row.feature_key, row]));
+  const records = VALIDATION_FEATURES.map((feature) => {
+    const record = rowsByKey.get(feature.key);
+    return {
+      key: feature.key,
+      title: feature.title,
+      implementationStatus: feature.implementationStatus,
+      testStatus: record?.test_status || 'NOT TESTED',
+      testType: record?.test_type || 'NOT RECORDED',
+      externalStatus: record?.external_status || feature.externalStatus,
+      testedAt: record?.tested_at || null,
+      testedBy: record?.tested_by || null,
+      evidence: record?.evidence || null,
+      notes: record?.notes || null,
+      procedure: feature.procedure,
+      expectedResult: feature.expectedResult,
+    };
+  });
+  res.json({ records });
+});
+
+router.patch('/validation/:key', (req, res) => {
+  const feature = VALIDATION_FEATURES.find((item) => item.key === req.params.key);
+  if (!feature) {
+    return res.status(404).json({ error: 'Validation feature not found.' });
+  }
+  const testStatus = req.body?.testStatus;
+  const testType = req.body?.testType;
+  const externalStatus = req.body?.externalStatus;
+  const testedBy = typeof req.body?.testedBy === 'string'
+    ? req.body.testedBy.trim()
+    : '';
+  const evidence = typeof req.body?.evidence === 'string'
+    ? req.body.evidence.trim()
+    : '';
+  const notes = typeof req.body?.notes === 'string'
+    ? req.body.notes.trim()
+    : null;
+
+  if (!['NOT TESTED', 'PASSED', 'FAILED'].includes(testStatus)) {
+    return res.status(400).json({ error: 'Invalid test status.' });
+  }
+  if (![
+    'NOT RECORDED',
+    'AUTOMATED',
+    'SYNTHETIC',
+    'REAL CAMERA',
+  ].includes(testType)) {
+    return res.status(400).json({ error: 'Invalid test type.' });
+  }
+  if (![
+    'NOT APPLICABLE',
+    'NOT CONFIGURED',
+    'CONFIGURED',
+    'EXTERNALLY UNVERIFIED',
+    'VERIFIED',
+  ].includes(externalStatus)) {
+    return res.status(400).json({ error: 'Invalid external status.' });
+  }
+  if (testStatus !== 'NOT TESTED' && (!testedBy || !evidence)) {
+    return res.status(400).json({
+      error: 'A tester name and evidence reference are required for a test result.',
+    });
+  }
+
+  const testedAt = testStatus === 'NOT TESTED' ? null : isoNow();
+  db.prepare(`
+    UPDATE validation_records
+    SET test_status = ?, test_type = ?, external_status = ?, tested_at = ?, tested_by = ?,
+        evidence = ?, notes = ?, updated_at = ?
+    WHERE feature_key = ?
+  `).run(
+    testStatus,
+    testType,
+    externalStatus,
+    testedAt,
+    testStatus === 'NOT TESTED' ? null : testedBy,
+    testStatus === 'NOT TESTED' ? null : evidence,
+    notes,
+    isoNow(),
+    feature.key
+  );
+
+  const record = db.prepare(
+    'SELECT * FROM validation_records WHERE feature_key = ?'
+  ).get(feature.key);
+  res.json({
+    record: {
+      key: feature.key,
+      title: feature.title,
+      implementationStatus: feature.implementationStatus,
+      testStatus: record.test_status,
+      testType: record.test_type,
+      externalStatus: record.external_status,
+      testedAt: record.tested_at,
+      testedBy: record.tested_by,
+      evidence: record.evidence,
+      notes: record.notes,
+      procedure: feature.procedure,
+      expectedResult: feature.expectedResult,
+    },
   });
 });
 
@@ -427,6 +623,16 @@ router.post('/cameras', (req, res) => {
     const sourceUri = typeof req.body?.sourceUri === 'string' ? req.body.sourceUri.trim() : null;
     const location = typeof req.body?.location === 'string' ? req.body.location.trim() : null;
     const roadSegmentId = req.body?.roadSegmentId == null ? null : Number(req.body.roadSegmentId);
+    if (!/^[A-Za-z0-9_-]+$/.test(cameraCode)) {
+      return res.status(400).json({
+        error: 'Camera code may contain only letters, numbers, hyphens, and underscores.',
+      });
+    }
+    if (['RTSP', 'IP'].includes(sourceType) && !sourceUri) {
+      return res.status(400).json({
+        error: `An authorized ${sourceType} source URI is required.`,
+      });
+    }
     if (roadSegmentId !== null && (!Number.isInteger(roadSegmentId) || roadSegmentId <= 0)) {
       return res.status(400).json({ error: 'Invalid road segment ID.' });
     }
@@ -588,7 +794,7 @@ router.post('/live/detect', async (req, res) => {
     : 0;
   const maxAgeDays = Number(process.env.CALIBRATION_MAX_AGE_DAYS || 30);
   const signatureMatches = cameraSignatureMatches(parsedSignature, cameraSignature);
-  const calibrationStatus = !activeCalibration
+  const baseCalibrationStatus = !activeCalibration
     ? 'NOT CALIBRATED'
     : !cameraStable
       ? 'CALIBRATION REQUIRED'
@@ -599,7 +805,6 @@ router.post('/live/detect', async (req, res) => {
           : parsedTestResult?.passed !== true
             ? 'CALIBRATION TEST REQUIRED'
             : 'CALIBRATED';
-  const speedChallanEnabled = calibrationStatus === 'CALIBRATED';
   const settings = getSystemSettings();
   try {
     const response = await fetch(`${cvServiceUrl}/detect-frame`, {
@@ -612,9 +817,9 @@ router.post('/live/detect', async (req, res) => {
         confidence: Number.isFinite(confidence) ? confidence : 0.25,
         timestamp: req.body?.timestamp || isoNow(),
         sessionId,
-        cameraStable: speedChallanEnabled,
+        cameraStable: baseCalibrationStatus === 'CALIBRATED',
         calibrationVersion: activeCalibration?.version || null,
-        calibration: speedChallanEnabled && activeCalibration?.homography_json
+        calibration: baseCalibrationStatus === 'CALIBRATED' && activeCalibration?.homography_json
           ? JSON.parse(activeCalibration.homography_json)
           : null,
       }),
@@ -627,6 +832,36 @@ router.post('/live/detect', async (req, res) => {
       });
     }
 
+    const calibrationDimensionMatches = activeCalibration
+      ? Number(activeCalibration.image_width) === Number(payload.frameWidth) &&
+        Number(activeCalibration.image_height) === Number(payload.frameHeight)
+      : true;
+    const calibrationConfigurationInvalid = activeCalibration &&
+      (!signatureMatches || !calibrationDimensionMatches);
+    const effectiveBaseCalibrationStatus = calibrationConfigurationInvalid
+      ? 'CALIBRATION INVALID'
+      : baseCalibrationStatus;
+    const cameraMotionStatus = payload.cameraMotionStatus || 'INSUFFICIENT DATA';
+    const cameraMotionStable = cameraMotionStatus === 'STABLE';
+    const cameraMovementDetected = cameraMotionStatus === 'MOVEMENT DETECTED';
+    if (
+      (cameraMovementDetected || calibrationConfigurationInvalid) &&
+      activeCalibration &&
+      cameraId != null
+    ) {
+      await invalidateActiveCalibration(cameraId);
+    }
+    const speedChallanEnabled = effectiveBaseCalibrationStatus === 'CALIBRATED' &&
+      cameraMotionStable;
+    const calibrationStatus = cameraMovementDetected
+      ? 'CAMERA MOVEMENT DETECTED'
+      : calibrationConfigurationInvalid
+        ? 'CALIBRATION INVALID'
+      : effectiveBaseCalibrationStatus === 'CALIBRATED'
+        ? cameraMotionStatus === 'STABLE'
+          ? 'CALIBRATED'
+          : 'CAMERA MOTION UNKNOWN'
+        : effectiveBaseCalibrationStatus;
     const now = isoNow();
     const speedByTrackingId = new Map(
       (payload.speedMeasurements || [])
@@ -727,8 +962,16 @@ router.post('/live/detect', async (req, res) => {
     res.json({
       ...payload,
       calibrationStatus,
-      calibrationVersion: activeCalibration?.version || null,
+      calibrationVersion: cameraMovementDetected || calibrationConfigurationInvalid
+        ? null
+        : activeCalibration?.version || null,
       speedChallanEnabled,
+      cameraMotionStatus,
+      cameraMovementDetected,
+      calibrationInvalidated:
+        (cameraMovementDetected || calibrationConfigurationInvalid) &&
+        Boolean(activeCalibration),
+      cameraMotion: payload.cameraMotion || null,
       testResult: parsedTestResult,
       applicableLimit: camera
         ? getApplicableLimit(camera, payload.detections?.[0]?.vehicleCategory, now)
@@ -739,7 +982,9 @@ router.post('/live/detect', async (req, res) => {
     if (error.name === 'TimeoutError') {
       return res.status(504).json({ error: 'Frame processing timed out.' });
     }
-    res.status(503).json({ error: 'Computer vision service is unavailable.' });
+    res.status(503).json({
+      error: `Computer vision service unavailable: ${error.message}`,
+    });
   }
 });
 
@@ -850,9 +1095,72 @@ router.post('/cameras/:id/calibrate', async (req, res) => {
   const imagePoints = req.body?.imagePoints;
   const worldPoints = req.body?.worldPoints;
   const cameraSignature = req.body?.cameraSignature;
+  const roadDimensions = req.body?.roadDimensions;
   if (!Array.isArray(imagePoints) || imagePoints.length !== 4 ||
       !Array.isArray(worldPoints) || worldPoints.length !== 4) {
     return res.status(400).json({ error: 'Four image points and four world points are required.' });
+  }
+  const imageWidth = Number(req.body?.imageWidth);
+  const imageHeight = Number(req.body?.imageHeight);
+  const validPointArray = (points) =>
+    points.every(
+      (point) =>
+        Array.isArray(point) &&
+        point.length === 2 &&
+        point.every((value) => Number.isFinite(Number(value)))
+    );
+  if (
+    !validPointArray(imagePoints) ||
+    !validPointArray(worldPoints)
+  ) {
+    return res.status(400).json({
+      error: 'Every image and world point must contain two finite numeric coordinates.',
+    });
+  }
+  if (
+    !Number.isInteger(imageWidth) ||
+    !Number.isInteger(imageHeight) ||
+    imageWidth <= 0 ||
+    imageHeight <= 0
+  ) {
+    return res.status(400).json({
+      error: 'Reference image width and height are required.',
+    });
+  }
+  if (
+    imagePoints.some(
+      ([x, y]) =>
+        Number(x) < 0 ||
+        Number(y) < 0 ||
+        Number(x) > imageWidth ||
+        Number(y) > imageHeight
+    )
+  ) {
+    return res.status(400).json({
+      error: 'Image points must be inside the captured reference image.',
+    });
+  }
+  if (
+    !cameraSignature ||
+    typeof cameraSignature !== 'object' ||
+    !cameraSignature.deviceId ||
+    !cameraSignature.facingMode
+  ) {
+    return res.status(400).json({
+      error: 'A camera configuration signature is required for calibration.',
+    });
+  }
+  if (
+    !roadDimensions ||
+    typeof roadDimensions !== 'object' ||
+    !Number.isFinite(Number(roadDimensions.widthMetres)) ||
+    !Number.isFinite(Number(roadDimensions.lengthMetres)) ||
+    Number(roadDimensions.widthMetres) <= 0 ||
+    Number(roadDimensions.lengthMetres) <= 0
+  ) {
+    return res.status(400).json({
+      error: 'Measured road width and length in metres are required.',
+    });
   }
   try {
     const response = await fetch(`${cvServiceUrl}/calibrate`, {
@@ -861,8 +1169,8 @@ router.post('/cameras/:id/calibrate', async (req, res) => {
       body: JSON.stringify({
         imagePoints,
         worldPoints,
-        imageWidth: req.body?.imageWidth,
-        imageHeight: req.body?.imageHeight,
+        imageWidth,
+        imageHeight,
       }),
       signal: AbortSignal.timeout(10000),
     });
@@ -878,10 +1186,11 @@ router.post('/cameras/:id/calibrate', async (req, res) => {
         homography: payload.homography,
         imagePoints,
         worldPoints,
-        imageWidth: Number(req.body?.imageWidth) || null,
-        imageHeight: Number(req.body?.imageHeight) || null,
+        imageWidth,
+        imageHeight,
         calibratedBy: req.body?.calibratedBy,
         cameraSignature,
+        roadDimensions,
       }));
     } else {
       db.exec('BEGIN IMMEDIATE');
@@ -891,19 +1200,21 @@ router.post('/cameras/:id/calibrate', async (req, res) => {
           INSERT INTO camera_calibrations (
             camera_id, image_width, image_height, homography_json,
             calibration_points_json, quality, calibrated_by, calibrated_at,
-            version, camera_signature_json, active
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+            version, camera_signature_json, road_dimensions_json,
+            validity_status, active
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'TEST REQUIRED', 1)
         `).run(
           id,
-          Number(req.body?.imageWidth) || null,
-          Number(req.body?.imageHeight) || null,
+          imageWidth,
+          imageHeight,
           JSON.stringify(payload.homography),
           JSON.stringify({ imagePoints, worldPoints }),
-          'Valid',
+          'Test Required',
           typeof req.body?.calibratedBy === 'string' ? req.body.calibratedBy.trim() : null,
           now,
           `CAL-${crypto.randomUUID().slice(0, 12).toUpperCase()}`,
-          JSON.stringify(cameraSignature || {})
+          JSON.stringify(cameraSignature || {}),
+          JSON.stringify(roadDimensions)
         );
         db.exec('COMMIT');
         calibration = db.prepare(
@@ -917,11 +1228,12 @@ router.post('/cameras/:id/calibrate', async (req, res) => {
     if (calibration) {
       db.prepare(`
         UPDATE cameras
-        SET calibrated = 1, calibration_quality = 'Valid', status = 'Configured', updated_at = ?
+        SET calibrated = 0, calibration_quality = 'Test Required',
+            status = 'Configured', updated_at = ?
         WHERE id = ?
       `).run(now, id);
     }
-    res.json({ calibration, status: 'CALIBRATED' });
+    res.json({ calibration, status: 'TEST REQUIRED' });
   } catch (error) {
     res.status(503).json({ error: error.message || 'Computer vision calibration service is unavailable.' });
   }
@@ -932,16 +1244,7 @@ router.post('/cameras/:id/calibration/invalidate', async (req, res) => {
   if (!Number.isInteger(id) || id <= 0) {
     return res.status(400).json({ error: 'Invalid camera ID.' });
   }
-  if (usesPostgresCalibration()) {
-    await invalidateCalibration(id);
-  } else {
-    db.prepare('UPDATE camera_calibrations SET active = 0 WHERE camera_id = ?').run(id);
-  }
-  db.prepare(`
-    UPDATE cameras
-    SET calibrated = 0, calibration_quality = 'Invalidated', status = 'Not Configured', updated_at = ?
-    WHERE id = ?
-  `).run(isoNow(), id);
+  await invalidateActiveCalibration(id);
   res.json({ status: 'CALIBRATION INVALID' });
 });
 
@@ -957,6 +1260,31 @@ router.post('/cameras/:id/calibration/test', async (req, res) => {
   const testPoints = req.body?.testPoints;
   if (!Array.isArray(testPoints) || testPoints.length !== 2) {
     return res.status(400).json({ error: 'Select two test points.' });
+  }
+  if (
+    testPoints.some(
+      (point) =>
+        !Array.isArray(point) ||
+        point.length !== 2 ||
+        point.some((value) => !Number.isFinite(Number(value)))
+    )
+  ) {
+    return res.status(400).json({
+      error: 'Start and end points must contain finite numeric coordinates.',
+    });
+  }
+  if (
+    testPoints.some(
+      ([x, y]) =>
+        Number(x) < 0 ||
+        Number(y) < 0 ||
+        Number(x) > Number(active.image_width) ||
+        Number(y) > Number(active.image_height)
+    )
+  ) {
+    return res.status(400).json({
+      error: 'Test points must be inside the calibration reference image.',
+    });
   }
   const referenceDistance = Number(req.body?.referenceDistanceMetres);
   const referenceTime = Number(req.body?.referenceElapsedSeconds);
@@ -991,6 +1319,26 @@ router.post('/cameras/:id/calibration/test', async (req, res) => {
         WHERE camera_id = ? AND version = ? AND active = 1
       `).run(JSON.stringify(payload), id, active.version);
     }
+    db.prepare(`
+      UPDATE camera_calibrations
+      SET validity_status = ?, quality = ?
+      WHERE camera_id = ? AND version = ? AND active = 1
+    `).run(
+      payload.passed ? 'VALID' : 'TEST FAILED',
+      payload.passed ? 'Valid' : 'Test Failed',
+      id,
+      active.version
+    );
+    db.prepare(`
+      UPDATE cameras
+      SET calibrated = ?, calibration_quality = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      payload.passed ? 1 : 0,
+      payload.passed ? 'Valid' : 'Test Failed',
+      isoNow(),
+      id
+    );
     res.json({ testResult: payload, calibrationVersion: active.version });
   } catch (error) {
     res.status(503).json({ error: error.message || 'Calibration test service is unavailable.' });
@@ -1220,7 +1568,402 @@ router.get('/processing/health', async (_req, res) => {
       modelLoaded: false,
       detail: 'Computer vision service is not reachable.',
     });
+
   }
+});
+
+router.get('/storage/health', (_req, res) => {
+  try {
+    for (const directory of [storageDir, evidenceDir]) {
+      fs.accessSync(directory, fs.constants.R_OK | fs.constants.W_OK);
+      const testPath = path.join(directory, `.health-${crypto.randomUUID()}`);
+      fs.writeFileSync(testPath, 'ok');
+      fs.unlinkSync(testPath);
+    }
+    res.json({
+      status: 'ok',
+      evidenceStorageAvailable: true,
+      persistentStorageConfigured: Boolean(process.env.LANELENS_STORAGE_DIR),
+    });
+  } catch (error) {
+    res.status(503).json({
+      status: 'unavailable',
+      evidenceStorageAvailable: false,
+      detail: error.message,
+    });
+  }
+});
+
+router.get('/video-validation', (_req, res) => {
+  const runs = db.prepare(`
+    SELECT * FROM recorded_video_validations
+    ORDER BY id DESC
+    LIMIT 50
+  `).all();
+  res.json({
+    runs: runs.map((run) => ({
+      ...run,
+      movement_timestamps: parseJsonArray(run.movement_timestamps_json),
+      movement_frames: parseJsonArray(run.movement_frames_json),
+    })),
+  });
+});
+
+router.post('/video-validation/upload', videoUpload.single('video'), (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ error: 'A recorded camera video is required.' });
+  }
+  const videoIdentifier = typeof req.body?.videoIdentifier === 'string'
+    ? req.body.videoIdentifier.trim()
+    : '';
+  const testerName = typeof req.body?.testerName === 'string'
+    ? req.body.testerName.trim()
+    : '';
+  const testScenario = typeof req.body?.testScenario === 'string'
+    ? req.body.testScenario.trim()
+    : null;
+  const sourceClassification = typeof req.body?.sourceClassification === 'string'
+    ? req.body.sourceClassification.trim()
+    : '';
+  const validSourceClassifications = new Set([
+    'REAL RECORDED CAMERA FOOTAGE',
+    'SYNTHETIC TEST FOOTAGE',
+  ]);
+  const cameraId = req.body?.cameraId == null ? null : Number(req.body.cameraId);
+  if (!videoIdentifier || !testerName) {
+    fs.unlinkSync(req.file.path);
+    return res.status(400).json({
+      error: 'Video identifier and tester name are required.',
+    });
+  }
+  if (!validSourceClassifications.has(sourceClassification)) {
+    fs.unlinkSync(req.file.path);
+    return res.status(400).json({
+      error: 'Select whether the uploaded footage is real recorded camera footage or synthetic test footage.',
+    });
+  }
+  if (cameraId !== null &&
+      (!Number.isInteger(cameraId) || cameraId <= 0 ||
+       !db.prepare('SELECT id FROM cameras WHERE id = ?').get(cameraId))) {
+    fs.unlinkSync(req.file.path);
+    return res.status(400).json({ error: 'Invalid camera ID.' });
+  }
+
+  const result = db.prepare(`
+    INSERT INTO recorded_video_validations (
+      video_identifier, tester_name, test_scenario, source_name, source_path,
+      camera_id, source_classification, status, progress, camera_movement_status,
+      speed_generation_disabled, challan_generation_disabled, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Queued', 0, 'NOT TESTED', 1, 1, ?)
+  `).run(
+    videoIdentifier,
+    testerName,
+    testScenario,
+    req.file.originalname,
+    req.file.path,
+    cameraId,
+    sourceClassification,
+    isoNow()
+  );
+  const run = db.prepare(
+    'SELECT * FROM recorded_video_validations WHERE id = ?'
+  ).get(result.lastInsertRowid);
+  res.status(201).json({ run });
+});
+
+router.patch('/video-validation/:id', (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'Invalid validation run ID.' });
+  }
+  const run = db.prepare(
+    'SELECT * FROM recorded_video_validations WHERE id = ?'
+  ).get(id);
+  if (!run) {
+    return res.status(404).json({ error: 'Validation run not found.' });
+  }
+  const observations = typeof req.body?.falsePositiveObservations === 'string'
+    ? req.body.falsePositiveObservations.trim()
+    : null;
+  const testerName = typeof req.body?.testerName === 'string'
+    ? req.body.testerName.trim()
+    : run.tester_name;
+  if (!testerName) {
+    return res.status(400).json({ error: 'Tester name is required.' });
+  }
+  db.prepare(`
+    UPDATE recorded_video_validations
+    SET false_positive_observations = ?, tester_name = ?
+    WHERE id = ?
+  `).run(observations || null, testerName, id);
+  const updated = db.prepare(
+    'SELECT * FROM recorded_video_validations WHERE id = ?'
+  ).get(id);
+  res.json({ run: updated, report: buildRecordedVideoReport(updated) });
+});
+
+router.get('/video-validation/:id/video', (req, res) => {
+  const id = Number(req.params.id);
+  const run = db.prepare(
+    'SELECT * FROM recorded_video_validations WHERE id = ?'
+  ).get(id);
+  if (!run) return res.status(404).json({ error: 'Validation run not found.' });
+  if (!run.source_path || !fs.existsSync(run.source_path)) {
+    return res.status(404).json({ error: 'Recorded video is unavailable.' });
+  }
+  const previewPath = path.join(previewDir, `${run.id}.mp4`);
+  if (fs.existsSync(previewPath)) {
+    return res.sendFile(previewPath);
+  }
+
+  const ffmpeg = spawn(ffmpegPath || 'ffmpeg', [
+    '-v', 'error',
+    '-y',
+    '-i', path.resolve(run.source_path),
+    '-an',
+    '-c:v', 'libx264',
+    '-preset', 'veryfast',
+    '-crf', '23',
+    '-pix_fmt', 'yuv420p',
+    '-movflags', '+faststart',
+    previewPath,
+  ], { windowsHide: true });
+  let stderr = '';
+  ffmpeg.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+  ffmpeg.on('error', (error) => {
+    if (!res.headersSent) {
+      res.status(503).json({
+        error: `Browser preview conversion failed: ${error.message}`,
+      });
+    }
+  });
+  ffmpeg.on('close', (code) => {
+    if (code !== 0) {
+      fs.rmSync(previewPath, { force: true });
+      if (!res.headersSent) {
+        res.status(422).json({
+          error: `Browser preview conversion failed: ${stderr.trim() || `FFmpeg exited with code ${code}`}`,
+        });
+      }
+      return;
+    }
+    res.sendFile(previewPath);
+  });
+});
+
+router.get('/video-validation/:id/report', (req, res) => {
+  const id = Number(req.params.id);
+  const run = db.prepare(
+    'SELECT * FROM recorded_video_validations WHERE id = ?'
+  ).get(id);
+  if (!run) return res.status(404).json({ error: 'Validation run not found.' });
+  const report = buildRecordedVideoReport(run);
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="lanelens-validation-${run.video_identifier.replace(/[^A-Za-z0-9_-]/g, '_')}.json"`
+  );
+  res.json(report);
+});
+
+router.post('/video-validation/:id/process', (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'Invalid validation run ID.' });
+  }
+  const run = db.prepare(
+    'SELECT * FROM recorded_video_validations WHERE id = ?'
+  ).get(id);
+  if (!run) return res.status(404).json({ error: 'Validation run not found.' });
+  if (run.status === 'Processing') {
+    return res.status(409).json({ error: 'This validation run is already processing.' });
+  }
+  if (!run.source_path || !fs.existsSync(run.source_path)) {
+    return res.status(422).json({ error: 'Recorded video is unavailable.' });
+  }
+
+  db.prepare(`
+    UPDATE recorded_video_validations
+    SET status = 'Processing', progress = 0, error_message = NULL,
+        camera_movement_status = 'PROCESSING'
+    WHERE id = ?
+  `).run(id);
+  res.status(202).json({
+    run: db.prepare(
+      'SELECT * FROM recorded_video_validations WHERE id = ?'
+    ).get(id),
+  });
+
+  setImmediate(async () => {
+    let stage = 'Preparing CV service request';
+    let movementTimestamps = [];
+    let movementFrames = [];
+    let movementDetected = false;
+    let latestStatus = 'PROCESSING';
+    let finalPayload = null;
+    try {
+      const response = await fetch(`${cvServiceUrl}/validate-motion-file`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          videoPath: run.source_path,
+          cameraId: run.camera_id,
+          videoIdentifier: run.video_identifier,
+        }),
+        signal: AbortSignal.timeout(30 * 60 * 1000),
+      });
+      stage = 'Reading CV service response';
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null);
+        throw new Error(payload?.detail || 'Recorded-video validation failed.');
+      }
+      if (!response.body) {
+        throw new Error('The CV service returned no validation stream.');
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let newline = buffer.indexOf('\n');
+        while (newline >= 0) {
+          const line = buffer.slice(0, newline).trim();
+          buffer = buffer.slice(newline + 1);
+          if (line) {
+            stage = 'Parsing CV service stream';
+            const payload = JSON.parse(line);
+            if (payload.type === 'error') {
+              throw new Error(payload.detail || 'Recorded-video validation failed.');
+            }
+            if (payload.type === 'progress') {
+              stage = 'Updating validation progress';
+              latestStatus = payload.cameraMotionStatus;
+              if (payload.movementDetected) {
+                movementDetected = true;
+                movementTimestamps.push(payload.timestampSeconds);
+                movementFrames.push(payload.frameNumber);
+              }
+              db.prepare(`
+                UPDATE recorded_video_validations
+                SET progress = ?, processed_frames = ?, camera_movement_status = ?
+                WHERE id = ?
+              `).run(
+                payload.progress,
+                payload.processedFrames,
+                payload.cameraMotionStatus,
+                id
+              );
+            } else if (payload.type === 'final') {
+              stage = 'Receiving CV service summary';
+              finalPayload = payload;
+            }
+          }
+          newline = buffer.indexOf('\n');
+        }
+      }
+      if (!finalPayload) {
+        throw new Error('The CV service did not return a final validation summary.');
+      }
+      stage = 'Validating CV service summary';
+      const processedFrames = Number(finalPayload.processedFrames);
+      const frameCount = Number(finalPayload.frameCount);
+      const fps = Number(finalPayload.fps);
+      const frameWidth = Number(finalPayload.frameWidth);
+      const frameHeight = Number(finalPayload.frameHeight);
+      if (!Number.isInteger(processedFrames) || processedFrames <= 0 ||
+          !Number.isInteger(frameCount) || frameCount <= 0 ||
+          !Number.isFinite(fps) || fps <= 0 ||
+          !Number.isInteger(frameWidth) || frameWidth <= 0 ||
+          !Number.isInteger(frameHeight) || frameHeight <= 0) {
+        throw new Error('The CV service returned incomplete video metadata.');
+      }
+
+      stage = 'Loading calibration';
+      const activeCalibration = run.camera_id
+        ? await loadActiveCalibration(run.camera_id)
+        : null;
+      const testResult = activeCalibration?.test_result
+        ? (typeof activeCalibration.test_result === 'string'
+            ? JSON.parse(activeCalibration.test_result)
+            : activeCalibration.test_result)
+        : null;
+      const calibrationValid = Boolean(
+        activeCalibration && testResult?.passed === true
+      );
+      const calibrationWasInvalidated = finalPayload.movementDetected;
+      stage = 'Updating calibration state';
+      if (calibrationWasInvalidated && run.camera_id) {
+        await invalidateActiveCalibration(run.camera_id);
+      }
+      const finalCalibrationValid = activeCalibration
+        ? (calibrationWasInvalidated ? false : calibrationValid)
+        : null;
+      const observedResults = [];
+      for (const timestamp of finalPayload.movementTimestamps || []) {
+        observedResults.push({
+          type: 'CAMERA MOVEMENT',
+          timestampSeconds: timestamp,
+          observed: true,
+        });
+      }
+      const reportJson = JSON.stringify({
+        observedResults,
+        testType: 'RECORDED VIDEO',
+        sourceType: run.source_classification,
+        sourceClassification: run.source_classification,
+      });
+      stage = 'Saving validation results';
+      db.prepare(`
+        UPDATE recorded_video_validations
+        SET status = 'Completed', progress = 100,
+            processed_frames = ?, frame_count = ?, fps = ?,
+            frame_width = ?, frame_height = ?,
+            camera_movement_status = ?,
+            movement_detected = ?, movement_timestamps_json = ?,
+            movement_frames_json = ?, calibration_valid = ?,
+            calibration_invalidated = ?,
+            calibration_version = ?, speed_generation_disabled = 1,
+            challan_generation_disabled = 1, report_json = ?,
+            completed_at = ?, error_message = NULL
+        WHERE id = ?
+      `).run(
+        processedFrames,
+        frameCount,
+        fps,
+        frameWidth,
+        frameHeight,
+        finalPayload.movementDetected
+          ? 'CAMERA MOVEMENT DETECTED'
+          : latestStatus,
+        finalPayload.movementDetected ? 1 : 0,
+        JSON.stringify(finalPayload.movementTimestamps || movementTimestamps),
+        JSON.stringify(finalPayload.movementFrames || movementFrames),
+        finalCalibrationValid == null
+          ? null
+          : finalCalibrationValid ? 1 : 0,
+        calibrationWasInvalidated ? 1 : 0,
+        activeCalibration?.version || null,
+        reportJson,
+        isoNow(),
+        id
+      );
+    } catch (error) {
+      const cause = error?.cause;
+      const causeDetail = cause?.code || cause?.message;
+      const detail = causeDetail
+        ? `${error.message} (${causeDetail})`
+        : error.message;
+      db.prepare(`
+        UPDATE recorded_video_validations
+        SET status = 'Failed', progress = 0,
+            camera_movement_status = 'FAILED',
+            error_message = ?, failure_stage = ?, completed_at = ?
+        WHERE id = ?
+      `).run(detail, stage, isoNow(), id);
+    }
+  });
 });
 
 router.post('/processing/jobs/upload', videoUpload.single('video'), (req, res) => {

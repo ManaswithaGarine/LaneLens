@@ -6,7 +6,11 @@ import {
   Search,
   XCircle,
 } from 'lucide-react';
-import { fetchViolations, reviewViolation } from '../services/operationsService';
+import {
+  apiUrl,
+  fetchViolations,
+  reviewViolation,
+} from '../services/operationsService';
 
 export default function Challans() {
   const [rows, setRows] = useState([]);
@@ -139,9 +143,9 @@ export default function Challans() {
                 </dl>
 
                 <div className="evidence-grid">
-                  {selected.vehicle_image_path && <img src={`/api/evidence/${selected.id}/vehicle`} alt="Vehicle evidence" />}
-                  {selected.evidence_frame_path && <img src={`/api/evidence/${selected.id}/frame`} alt="Evidence frame" />}
-                  {selected.plate_crop_path && <img src={`/api/evidence/${selected.id}/plate`} alt="Plate evidence" />}
+                  {selected.vehicle_image_path && <img src={apiUrl(`/evidence/${selected.id}/vehicle`)} alt="Vehicle evidence" />}
+                  {selected.evidence_frame_path && <img src={apiUrl(`/evidence/${selected.id}/frame`)} alt="Evidence frame" />}
+                  {selected.plate_crop_path && <img src={apiUrl(`/evidence/${selected.id}/plate`)} alt="Plate evidence" />}
                 </div>
 
                 {selected.status !== 'Approved' && selected.status !== 'Rejected' && (

@@ -28,11 +28,19 @@ async function ensureSchema() {
         active BOOLEAN NOT NULL DEFAULT TRUE,
         camera_signature JSONB,
         test_result JSONB,
+        road_dimensions JSONB,
+        validity_status TEXT NOT NULL DEFAULT 'TEST REQUIRED',
         UNIQUE (camera_id, version)
       );
 
       CREATE INDEX IF NOT EXISTS idx_camera_calibrations_active
       ON camera_calibrations (camera_id, active);
+
+      ALTER TABLE camera_calibrations
+      ADD COLUMN IF NOT EXISTS road_dimensions JSONB;
+
+      ALTER TABLE camera_calibrations
+      ADD COLUMN IF NOT EXISTS validity_status TEXT NOT NULL DEFAULT 'TEST REQUIRED';
     `);
   }
   await schemaPromise;
@@ -63,6 +71,7 @@ export async function saveCalibration({
   imageHeight,
   calibratedBy,
   cameraSignature,
+  roadDimensions,
 }) {
   if (!pool) return null;
   await ensureSchema();
@@ -79,8 +88,10 @@ export async function saveCalibration({
         INSERT INTO camera_calibrations (
           camera_id, version, homography_json, calibration_points_json,
           image_width, image_height, quality, calibrated_by,
-          calibrated_at, active, camera_signature
-        ) VALUES ($1, $2, $3, $4, $5, $6, 'Valid', $7, NOW(), TRUE, $8)
+          calibrated_at, active, camera_signature, road_dimensions,
+          validity_status
+        ) VALUES ($1, $2, $3, $4, $5, $6, 'Test Required', $7, NOW(),
+                  TRUE, $8, $9, 'TEST REQUIRED')
         RETURNING *
       `,
       [
@@ -92,6 +103,7 @@ export async function saveCalibration({
         imageHeight,
         calibratedBy || null,
         JSON.stringify(cameraSignature || {}),
+        JSON.stringify(roadDimensions || {}),
       ]
     );
     await client.query('COMMIT');
@@ -110,7 +122,11 @@ export async function saveCalibrationTest(cameraId, version, testResult) {
   const result = await pool.query(
     `
       UPDATE camera_calibrations
-      SET test_result = $3
+      SET test_result = $3,
+          validity_status = CASE WHEN $3->>'passed' = 'true'
+            THEN 'VALID' ELSE 'TEST FAILED' END,
+          quality = CASE WHEN $3->>'passed' = 'true'
+            THEN 'Valid' ELSE 'Test Failed' END
       WHERE camera_id = $1 AND version = $2 AND active = TRUE
       RETURNING *
     `,

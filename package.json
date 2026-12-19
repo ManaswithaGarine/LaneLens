@@ -4,7 +4,7 @@
   "description": "LaneLens – Vehicle Speed Monitoring System",
   "type": "module",
   "scripts": {
-    "dev": "concurrently -n \"SERVER,CLIENT\" -c \"blue,green\" \"node server/index.js\" \"vite\"",
+    "dev": "concurrently -n \"SERVER,CLIENT,CV\" -c \"blue,green,yellow\" \"node server/index.js\" \"vite\" \"python -m uvicorn app:app --app-dir computer-vision --host 127.0.0.1 --port 8000\"",
     "server": "node server/index.js",
     "client": "vite",
     "cv": "python -m uvicorn app:app --app-dir computer-vision --host 127.0.0.1 --port 8000",
